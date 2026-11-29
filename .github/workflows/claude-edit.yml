@@ -1426,6 +1426,12 @@ jobs:
           turns="${3:-}"
           fail() {
             echo "::error::The direct Claude run ($label) failed: $1"
+            # A failed edit saves nothing, so SEED must not show a partial "I changed
+            # X": the owner's summary becomes the reason. (A failed look is undone and
+            # the first pass's summary stays, as with the GitHub Action.)
+            if [ "$label" = main ]; then
+              printf '%s\n' "The site builder couldn't finish this change ($1), so nothing was saved this time." > "$seed/summary.md" 2> /dev/null || true
+            fi
             echo "Direct Claude run ($label) failed: $1" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
@@ -1446,16 +1452,23 @@ jobs:
           err="$dir/$label.err"
           mkdir -p "$home"
           # The same tools as the GitHub Action step (Read, Edit, Write, Glob, Grep;
-          # no Bash, WebFetch or WebSearch), with writes held to site/ and the run's
-          # own folder, no reading of /proc (where the key sits in the environment),
-          # no MCP servers, and anything not allowed refused without asking.
+          # no Bash, WebFetch or WebSearch), with reads held to the checkout and the
+          # run's own folder, writes held to site/ and the run's own folder, no MCP
+          # servers, and anything not allowed refused without asking. The process,
+          # file-descriptor and device paths (where the key could be read from the
+          # environment) are denied outright, in each spelling, for all three
+          # reading tools; the permission check resolves symlinks and "..".
           # shellcheck disable=SC2054 # --tools takes one comma-separated word
           args=(-p "Read $prompt_file and follow the instructions in it."
             --max-turns "$turns"
             --add-dir "$seed"
             --tools Read,Edit,Write,Glob,Grep
-            --allowedTools Read Glob Grep "Edit(./site/**)" "Write(./site/**)" "Edit(/$seed/**)" "Write(/$seed/**)"
-            --disallowedTools Bash WebFetch WebSearch "Read(//proc/**)"
+            --allowedTools "Read(./**)" "Glob(./**)" "Grep(./**)" "Read(/$seed/**)" "Glob(/$seed/**)" "Grep(/$seed/**)"
+              "Edit(./site/**)" "Write(./site/**)" "Edit(/$seed/**)" "Write(/$seed/**)"
+            --disallowedTools Bash WebFetch WebSearch
+              "Read(//proc/**)" "Read(//proc)" "Read(//dev/**)" "Read(//dev)" "Read(//sys/**)" "Read(//run/**)"
+              "Glob(//proc/**)" "Glob(//proc)" "Glob(//dev/**)" "Glob(//dev)" "Glob(//sys/**)" "Glob(//run/**)"
+              "Grep(//proc/**)" "Grep(//proc)" "Grep(//dev/**)" "Grep(//dev)" "Grep(//sys/**)" "Grep(//run/**)"
             --strict-mcp-config
             --permission-mode dontAsk
             --no-session-persistence
@@ -1523,7 +1536,14 @@ jobs:
               print("Result: %s, error %s, %s turns, %s ms, about $%s" % (
                   clean(result.get("subtype")), result.get("is_error"), result.get("num_turns"), result.get("duration_ms"), result.get("total_cost_usd")))
               if result.get("is_error") or rc != 0 or result.get("subtype") != "success":
-                  reason = clean(result.get("result") or result.get("subtype") or "exit code %d" % rc, 300)
+                  errors = result.get("errors") or []
+                  first_error = errors[0] if isinstance(errors, list) and errors else ""
+                  if isinstance(first_error, dict):
+                      first_error = first_error.get("message") or json.dumps(first_error)
+                  if result.get("subtype") == "error_max_turns" and first_error:
+                      reason = clean(first_error, 300)
+                  else:
+                      reason = clean(result.get("result") or first_error or result.get("subtype") or "exit code %d" % rc, 300)
                   if result.get("api_error_status"):
                       reason = "API answered %s: %s" % (result.get("api_error_status"), reason)
           # The key must be in no file Claude could write: site/ and the run folder
