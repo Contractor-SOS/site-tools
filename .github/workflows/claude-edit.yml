@@ -5,6 +5,14 @@
 # This workflow checks out the site's preview branch, has Claude Code edit the
 # files in site/, commits the result to preview and reports back to SEED.
 # Cloudflare Pages then rebuilds preview.<domain> on its own.
+#
+# Two ways of signing in to Claude:
+# - API key (ANTHROPIC_API_KEY passed by the caller): Claude Code runs as a
+#   direct headless run (`claude -p`, npm package @anthropic-ai/claude-code at
+#   a pinned version), not through the Claude Code GitHub Action. A failed or
+#   refused direct run fails the job; it never falls back to the plan token.
+# - Plan token (CLAUDE_CODE_OAUTH_TOKEN, used only when no API key is passed):
+#   the Claude Code GitHub Action runs Claude, as before.
 name: Claude edit (shared)
 
 on:
@@ -56,7 +64,7 @@ on:
         # Checked in the first step instead, so a missing secret fails with a readable message
         required: false
       ANTHROPIC_API_KEY:
-        description: Anthropic API key (optional). When set, runs sign in with it and are billed to the API account; when not, they use CLAUDE_CODE_OAUTH_TOKEN
+        description: Anthropic API key (optional). When set, Claude runs directly with `claude -p` (not the GitHub Action), signs in with it and is billed to the API account; when not, the GitHub Action runs with CLAUDE_CODE_OAUTH_TOKEN
         required: false
       SEED_WEBHOOK_SECRET:
         description: Shared secret SEED uses to check that a result really came from this workflow (optional)
@@ -85,6 +93,7 @@ jobs:
       REQUEST_ID: ${{ inputs.request_id }}
     steps:
       - name: Check the setup
+        id: setup
         env:
           TOKEN_SET: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           API_KEY_SET: ${{ secrets.ANTHROPIC_API_KEY != '' }}
@@ -108,10 +117,14 @@ jobs:
           PY
           # Either sign-in works: the API key wins when both are there. Only the
           # kind of sign-in is ever written down, never any part of a value.
+          # The output signin picks which Claude steps run below: api_key runs
+          # the direct `claude -p` steps, plan_token the GitHub Action steps.
           if [ "$API_KEY_SET" = "true" ]; then
-            signin="API key"
+            signin="API key (direct run)"
+            echo "signin=api_key" >> "$GITHUB_OUTPUT"
           elif [ "$TOKEN_SET" = "true" ]; then
             signin="plan token"
+            echo "signin=plan_token" >> "$GITHUB_OUTPUT"
           else
             echo "::error::This repo can't see a Claude sign-in: neither the ANTHROPIC_API_KEY nor the CLAUDE_CODE_OAUTH_TOKEN secret is available. In the organization's Settings, open Secrets and variables, then Actions, edit the secret you use, set Repository access to Public repositories, and check that the site's caller workflow passes it on."
             exit 1
@@ -1318,8 +1331,248 @@ jobs:
           } > "$work/prompt.md"
           cat "$work/prompt.md"
 
+      # Only with the API key. No AI and no key in this step: it installs Claude
+      # Code at a pinned version from a lockfile (exact version and checksum, no
+      # install scripts) under RUNNER_TEMP, never into site/, and writes run.sh,
+      # which the direct Claude steps below run.
+      - name: Install Claude Code for the direct run
+        if: steps.setup.outputs.signin == 'api_key'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/claude-direct"
+          mkdir -p "$dir"
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::The direct Claude run is set up for x86_64 runners only"; exit 1; }
+          cat > "$dir/package.json" <<'JSON'
+          {
+            "name": "claude-direct-run",
+            "private": true,
+            "dependencies": {
+              "@anthropic-ai/claude-code": "2.1.332"
+            }
+          }
+          JSON
+          cat > "$dir/package-lock.json" <<'JSON'
+          {
+            "name": "claude-direct-run",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+              "": {
+                "name": "claude-direct-run",
+                "dependencies": {
+                  "@anthropic-ai/claude-code": "2.1.332"
+                }
+              },
+              "node_modules/@anthropic-ai/claude-code": {
+                "version": "2.1.332",
+                "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.332.tgz",
+                "integrity": "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q==",
+                "hasInstallScript": true,
+                "license": "SEE LICENSE IN README.md",
+                "bin": {
+                  "claude": "bin/claude.exe"
+                },
+                "engines": {
+                  "node": ">=22.0.0"
+                },
+                "optionalDependencies": {
+                  "@anthropic-ai/claude-code-darwin-arm64": "2.1.332",
+                  "@anthropic-ai/claude-code-darwin-x64": "2.1.332",
+                  "@anthropic-ai/claude-code-linux-arm64": "2.1.332",
+                  "@anthropic-ai/claude-code-linux-arm64-musl": "2.1.332",
+                  "@anthropic-ai/claude-code-linux-x64": "2.1.332",
+                  "@anthropic-ai/claude-code-linux-x64-musl": "2.1.332",
+                  "@anthropic-ai/claude-code-win32-arm64": "2.1.332",
+                  "@anthropic-ai/claude-code-win32-x64": "2.1.332"
+                }
+              },
+              "node_modules/@anthropic-ai/claude-code-linux-x64": {
+                "version": "2.1.332",
+                "resolved": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.332.tgz",
+                "integrity": "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==",
+                "cpu": [
+                  "x64"
+                ],
+                "license": "SEE LICENSE IN LICENSE.md",
+                "optional": true,
+                "os": [
+                  "linux"
+                ]
+              }
+            }
+          }
+          JSON
+          # --ignore-scripts: the package's own install script only copies the
+          # binary below over a stub; run.sh starts that binary directly.
+          (cd "$dir" && timeout 240 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error)
+          bin="$dir/node_modules/@anthropic-ai/claude-code-linux-x64/claude"
+          version=$("$bin" --version 2> /dev/null | cut -d' ' -f1 || true)
+          if [ "$version" != "2.1.332" ]; then
+            echo "::error::Claude Code for the direct run did not install as version 2.1.332 (got '${version:-nothing}')"
+            exit 1
+          fi
+          echo "Claude Code $version is installed for the direct run."
+          # run.sh <label> <prompt file> <most turns>: runs Claude Code headless
+          # with the API key, the same prompt, working folder, tools and turn limit
+          # as the GitHub Action step, and fails the step when the run fails.
+          cat > "$dir/run.sh" <<'SH'
+          set -uo pipefail
+          dir="$RUNNER_TEMP/claude-direct"
+          bin="$dir/node_modules/@anthropic-ai/claude-code-linux-x64/claude"
+          seed="$RUNNER_TEMP/seed"
+          label="${1:-}"
+          prompt_file="${2:-}"
+          turns="${3:-}"
+          fail() {
+            echo "::error::The direct Claude run ($label) failed: $1"
+            echo "Direct Claude run ($label) failed: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          case "$label" in main|look-1|look-2) ;; *) label="?"; fail "run.sh needs main, look-1 or look-2" ;; esac
+          [ -n "${ANTHROPIC_API_KEY:-}" ] || fail "no API key reached this step"
+          [ -x "$bin" ] || fail "Claude Code is not installed"
+          [ -s "$prompt_file" ] || fail "the instructions file is missing"
+          case "$turns" in ''|*[!0-9]*) fail "the turn limit must be a whole number" ;; esac
+          # The model comes from the run's inputs: only a plain model name is let
+          # through, and only ever as one argument, never through a shell.
+          model="${CLAUDE_MODEL:-}"
+          model_re='^[A-Za-z0-9][A-Za-z0-9._:@-]{0,99}(\[[0-9a-z]{1,8}\])?$'
+          if [ -n "$model" ] && ! [[ "$model" =~ $model_re ]]; then
+            fail "the model name has characters a model name can't have"
+          fi
+          home="$dir/home-$label"
+          out="$dir/$label.jsonl"
+          err="$dir/$label.err"
+          mkdir -p "$home"
+          # The same tools as the GitHub Action step (Read, Edit, Write, Glob, Grep;
+          # no Bash, WebFetch or WebSearch), with writes held to site/ and the run's
+          # own folder, no reading of /proc (where the key sits in the environment),
+          # no MCP servers, and anything not allowed refused without asking.
+          # shellcheck disable=SC2054 # --tools takes one comma-separated word
+          args=(-p "Read $prompt_file and follow the instructions in it."
+            --max-turns "$turns"
+            --add-dir "$seed"
+            --tools Read,Edit,Write,Glob,Grep
+            --allowedTools Read Glob Grep "Edit(./site/**)" "Write(./site/**)" "Edit(/$seed/**)" "Write(/$seed/**)"
+            --disallowedTools Bash WebFetch WebSearch "Read(//proc/**)"
+            --strict-mcp-config
+            --permission-mode dontAsk
+            --no-session-persistence
+            --output-format stream-json
+            --verbose)
+          [ -z "$model" ] || args+=(--model "$model")
+          echo "Claude Code runs directly with the API key ($label)."
+          # Claude gets the key and nothing else: no GitHub token, no OIDC request
+          # token, no plan token, no other API address; a fresh HOME; git that runs
+          # no hooks or fsmonitor program.
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
+            -u GITHUB_TOKEN -u GH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_AUTH_TOKEN \
+            -u ANTHROPIC_BASE_URL -u CLAUDE_MODEL -u SEED_WEBHOOK_SECRET -u WEBHOOK_SECRET \
+            HOME="$home" DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+            GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false \
+            "$bin" "${args[@]}" < /dev/null > "$out" 2> "$err"
+          rc=$?
+          # What happened, for the log: tool calls, Claude's words and the result,
+          # with the key cut out of every line should it ever appear. Then a check
+          # that the key is in no file Claude could write.
+          python3 - "$out" "$err" "$rc" "$dir/$label.reason" "$seed" <<'PY'
+          import json, os, sys
+          out, err, rc, reason_file, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+          key = os.environ.get("ANTHROPIC_API_KEY", "")
+          def clean(text, limit=400):
+              text = str(text)
+              if key:
+                  text = text.replace(key, "[key removed]")
+              text = " ".join(text.split())
+              return text if len(text) <= limit else text[:limit] + "…"
+          result = None
+          try:
+              lines = open(out, encoding="utf-8", errors="replace").read().splitlines()
+          except OSError:
+              lines = []
+          for line in lines:
+              try:
+                  m = json.loads(line)
+              except ValueError:
+                  continue
+              kind = m.get("type")
+              if kind == "system" and m.get("subtype") == "init":
+                  print("Started: model %s, sign-in %s, tools %s, permission mode %s" % (
+                      clean(m.get("model")), clean(m.get("apiKeySource")), clean(",".join(m.get("tools") or [])), clean(m.get("permissionMode"))))
+              elif kind == "assistant":
+                  for c in (m.get("message") or {}).get("content") or []:
+                      if c.get("type") == "text" and c.get("text", "").strip():
+                          print("Claude: " + clean(c["text"]))
+                      elif c.get("type") == "tool_use":
+                          i = c.get("input") or {}
+                          what = i.get("file_path") or i.get("path") or i.get("pattern") or ""
+                          print("Tool: %s %s" % (clean(c.get("name"), 40), clean(what, 200)))
+              elif kind == "result":
+                  result = m
+          reason = ""
+          if result is None:
+              tail = [clean(l, 300) for l in open(err, encoding="utf-8", errors="replace").read().splitlines()[-5:]] if os.path.exists(err) else []
+              for l in tail:
+                  print("stderr: " + l)
+              reason = "Claude Code stopped without a result (exit code %d)%s" % (rc, (": " + tail[-1]) if tail else "")
+          else:
+              print("Result: %s, error %s, %s turns, %s ms, about $%s" % (
+                  clean(result.get("subtype")), result.get("is_error"), result.get("num_turns"), result.get("duration_ms"), result.get("total_cost_usd")))
+              if result.get("is_error") or rc != 0 or result.get("subtype") != "success":
+                  reason = clean(result.get("result") or result.get("subtype") or "exit code %d" % rc, 300)
+                  if result.get("api_error_status"):
+                      reason = "API answered %s: %s" % (result.get("api_error_status"), reason)
+          # The key must be in no file Claude could write: site/ and the run folder
+          leaked = []
+          if key:
+              needle = key.encode()
+              for top in ("site", seed):
+                  for root, dirs, files in os.walk(top):
+                      for name in files:
+                          path = os.path.join(root, name)
+                          try:
+                              if os.path.islink(path) or os.path.getsize(path) > 200 * 1024 * 1024:
+                                  continue
+                              with open(path, "rb") as f:
+                                  if needle in f.read():
+                                      leaked.append(path)
+                          except OSError:
+                              pass
+          if leaked:
+              for path in leaked:
+                  try:
+                      os.remove(path)
+                  except OSError:
+                      pass
+              with open(os.path.join(seed, "summary.md"), "w", encoding="utf-8") as f:
+                  f.write("The site builder stopped this change for safety, so nothing was saved this time. Send the request again.\n")
+              reason = "a secret turned up in %d file(s) Claude could write; they were removed" % len(leaked)
+          open(reason_file, "w", encoding="utf-8").write(reason)
+          PY
+          reason=$(cat "$dir/$label.reason" 2> /dev/null || echo "the run could not be read")
+          [ -z "$reason" ] || fail "$reason"
+          echo "The direct Claude run ($label) finished."
+          SH
+
+      # Only with the API key: the same prompt, working folder, tools and turn
+      # limit as the GitHub Action step below, run directly by Claude Code.
+      - name: Run Claude (API key, direct run)
+        id: claude_direct
+        if: steps.setup.outputs.signin == 'api_key'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
+        run: bash "$RUNNER_TEMP/claude-direct/run.sh" main "$RUNNER_TEMP/seed/prompt.md" "$MAX_TURNS"
+
+      # Only with the plan token: the GitHub Action, exactly as before.
       - name: Run Claude
         id: claude
+        if: steps.setup.outputs.signin == 'plan_token'
         uses: anthropics/claude-code-action@v1
         with:
           # Exactly one of these two is non-empty: the API key when it is set,
@@ -2158,9 +2411,22 @@ jobs:
 
       # A second, separate Claude pass with the same sign-in and tools: it opens
       # the pictures, judges its own change at each size and corrects it.
+      # With the API key it runs directly (first step), with the plan token
+      # through the GitHub Action (second step); never both.
+      - name: Look at the pictures and correct the change (API key, direct run)
+        id: look_direct1
+        if: steps.look1.outputs.look == 'yes' && steps.setup.outputs.signin == 'api_key'
+        timeout-minutes: 8
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.look_max_turns }}
+        run: bash "$RUNNER_TEMP/claude-direct/run.sh" look-1 "$RUNNER_TEMP/seed/look-1/prompt.md" "$MAX_TURNS"
+
       - name: Look at the pictures and correct the change
         id: look_claude1
-        if: steps.look1.outputs.look == 'yes'
+        if: steps.look1.outputs.look == 'yes' && steps.setup.outputs.signin == 'plan_token'
         timeout-minutes: 8
         continue-on-error: true
         uses: anthropics/claude-code-action@v1
@@ -2183,7 +2449,8 @@ jobs:
         if: steps.look1.outputs.look == 'yes'
         timeout-minutes: 10
         env:
-          LOOK_OUTCOME: ${{ steps.look_claude1.outcome }}
+          # The outcome of whichever look step ran (direct run or GitHub Action)
+          LOOK_OUTCOME: ${{ steps.setup.outputs.signin == 'api_key' && steps.look_direct1.outcome || steps.look_claude1.outcome }}
         run: bash "$RUNNER_TEMP/seed-look/look.sh" after 1
 
       # Only when the look changed something: pictures once more and a last look
@@ -2195,9 +2462,20 @@ jobs:
         continue-on-error: true
         run: bash "$RUNNER_TEMP/seed-look/look.sh" shoot 2
 
+      - name: Look again and confirm (API key, direct run)
+        id: look_direct2
+        if: steps.look2.outputs.look == 'yes' && steps.setup.outputs.signin == 'api_key'
+        timeout-minutes: 8
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.look_max_turns }}
+        run: bash "$RUNNER_TEMP/claude-direct/run.sh" look-2 "$RUNNER_TEMP/seed/look-2/prompt.md" "$MAX_TURNS"
+
       - name: Look again and confirm
         id: look_claude2
-        if: steps.look2.outputs.look == 'yes'
+        if: steps.look2.outputs.look == 'yes' && steps.setup.outputs.signin == 'plan_token'
         timeout-minutes: 8
         continue-on-error: true
         uses: anthropics/claude-code-action@v1
@@ -2218,7 +2496,7 @@ jobs:
         if: steps.look2.outputs.look == 'yes'
         timeout-minutes: 10
         env:
-          LOOK_OUTCOME: ${{ steps.look_claude2.outcome }}
+          LOOK_OUTCOME: ${{ steps.setup.outputs.signin == 'api_key' && steps.look_direct2.outcome || steps.look_claude2.outcome }}
         run: bash "$RUNNER_TEMP/seed-look/look.sh" after 2
 
       # The summary for the owner: the first pass's summary, then "What I

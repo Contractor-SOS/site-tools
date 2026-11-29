@@ -12,6 +12,7 @@ Shared GitHub Actions workflows for every website CSOS hosts. Each site repo car
 
 - This repo and every site repo are **public**, so they can share these workflows and read organization secrets on GitHub Free. Never commit passwords, API keys or tokens. Run logs are public too.
 - Organization secret `CLAUDE_CODE_OAUTH_TOKEN` (**Settings → Secrets and variables → Actions**, repository access: all repositories). It comes from running `claude setup-token`, uses that person's Claude subscription, and lasts a year.
+- Optional organization secret `ANTHROPIC_API_KEY`, passed on by the site's caller. When a run gets it, Claude Code runs directly (`claude -p`, `@anthropic-ai/claude-code` pinned at 2.1.332, the same prompt, tools and turn limit) instead of through the Claude GitHub Action, and the run's Summary says "Claude sign-in for this run: API key (direct run)". A failed or refused direct run fails the job; it never falls back to `CLAUDE_CODE_OAUTH_TOKEN`. Without the key, the Action runs with `CLAUDE_CODE_OAUTH_TOKEN` as before ("... plan token").
 - Optional organization secret `SEED_WEBHOOK_SECRET`: when set, each result sent to SEED carries an `X-SEED-Signature` header (see below). Add the same value to SEED as the Zite secret `ZITE_SEED_WEBHOOK_SECRET` and SEED rejects results without a valid signature.
 - The Claude GitHub App is installed on the organization for all repositories.
 
