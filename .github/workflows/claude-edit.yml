@@ -140,16 +140,28 @@ jobs:
         with:
           ref: preview
           fetch-depth: 0
-          # The push token must not stay in .git/config, where Claude's Read tool
-          # could see it. The site repositories are public, so every fetch works
-          # without it; only the push in "Commit to preview" gets the token.
+          # The token must not stay in .git/config, where Claude's Read tool
+          # could see it. Only two git commands get it, each through environment
+          # variables for that one command: the fetch of main just below (a
+          # private site repository can't be read without it) and the push in
+          # "Commit to preview".
           persist-credentials: false
 
       - name: Bring preview up to date with the live site
+        env:
+          # The job's token, for the one fetch below. It goes to git in environment
+          # variables for that command only (never a file or the command line) and
+          # is masked. This step ends before Claude starts.
+          FETCH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git config user.name "Claude (SEED)"
           git config user.email "noreply@anthropic.com"
-          git fetch --quiet origin main
+          auth=$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch --quiet --no-recurse-submodules origin main
+          unset auth FETCH_TOKEN
           if git merge-base --is-ancestor origin/main HEAD; then
             echo "preview already includes everything on main"
           else
