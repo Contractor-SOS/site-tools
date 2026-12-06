@@ -126,7 +126,7 @@ jobs:
             signin="plan token"
             echo "signin=plan_token" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::This repo can't see a Claude sign-in: neither the ANTHROPIC_API_KEY nor the CLAUDE_CODE_OAUTH_TOKEN secret is available. In the organization's Settings, open Secrets and variables, then Actions, edit the secret you use, set Repository access to Public repositories, and check that the site's caller workflow passes it on."
+            echo "::error::This repo can't see a Claude sign-in: neither the ANTHROPIC_API_KEY nor the CLAUDE_CODE_OAUTH_TOKEN secret is available. In the organization's Settings, open Secrets and variables, then Actions, edit the secret you use, set Repository access to All repositories (or a list that includes this site's repository), and check that the site's caller workflow passes it on."
             exit 1
           fi
           echo "Claude signs in with the $signin."
