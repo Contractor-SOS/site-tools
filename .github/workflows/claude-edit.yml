@@ -6,13 +6,18 @@
 # files in site/, commits the result to preview and reports back to SEED.
 # Cloudflare Pages then rebuilds preview.<domain> on its own.
 #
-# Two ways of signing in to Claude:
-# - API key (ANTHROPIC_API_KEY passed by the caller): Claude Code runs as a
-#   direct headless run (`claude -p`, npm package @anthropic-ai/claude-code at
-#   a pinned version), not through the Claude Code GitHub Action. A failed or
-#   refused direct run fails the job; it never falls back to the plan token.
-# - Plan token (CLAUDE_CODE_OAUTH_TOKEN, used only when no API key is passed):
-#   the Claude Code GitHub Action runs Claude, as before.
+# Two ways of signing in to Claude, one way of running it:
+# - API key (ANTHROPIC_API_KEY passed by the caller) wins when it is there.
+# - Plan token (CLAUDE_CODE_OAUTH_TOKEN) is used only when no API key is passed.
+# Either way Claude Code runs as the same fenced direct headless run (`claude
+# -p`, npm package @anthropic-ai/claude-code at a pinned version, run.sh
+# below): reads held to the checkout and the run folder, writes held to site/
+# and Claude's own summary, crop list and look notes. A failed or refused run
+# fails the job; it never falls back to the other sign-in.
+#
+# What the owner sent (request, history, screenshots, attachments) and SEED's
+# private address are read from the run's own workflow_dispatch inputs in the
+# event file, never from this workflow's inputs or env, which the log prints.
 name: Claude edit (shared)
 
 on:
@@ -22,20 +27,26 @@ on:
         description: SEED change request ID, or any label for a manual run
         type: string
         required: true
+      # request, screenshots, attachments and history: leave them out. GitHub
+      # prints these inputs in the run log, so the workflow reads them from the
+      # run's own workflow_dispatch inputs instead. A caller that still passes
+      # them keeps working (they are used only when the run has no such inputs
+      # of its own) and gets a warning that names the caller change.
       request:
-        description: What to change, in plain English
+        description: Leave out (read from the run's own inputs). What to change, in plain English
         type: string
-        required: true
+        required: false
+        default: ""
       screenshots:
-        description: Reference images such as marked-up screenshots (URLs separated by spaces, commas or new lines)
+        description: Leave out (read from the run's own inputs). Reference images such as marked-up screenshots (URLs separated by spaces, commas or new lines)
         type: string
         default: ""
       attachments:
-        description: Files to add to the site, such as photos (URLs separated by spaces, commas or new lines; end a URL with \#name=<file name> to name the file)
+        description: Leave out (read from the run's own inputs). Files to add to the site, such as photos (URLs separated by spaces, commas or new lines; end a URL with \#name=<file name> to name the file)
         type: string
         default: ""
       history:
-        description: Earlier requests and Claude's replies for this site, oldest first
+        description: Leave out (read from the run's own inputs). Earlier requests and Claude's replies for this site, oldest first
         type: string
         default: ""
       callback_url:
@@ -64,10 +75,10 @@ on:
         # Checked in the first step instead, so a missing secret fails with a readable message
         required: false
       ANTHROPIC_API_KEY:
-        description: Anthropic API key (optional). When set, Claude runs directly with `claude -p` (not the GitHub Action), signs in with it and is billed to the API account; when not, the GitHub Action runs with CLAUDE_CODE_OAUTH_TOKEN
+        description: Anthropic API key (optional). When set, Claude signs in with it and is billed to the API account; when not, Claude signs in with CLAUDE_CODE_OAUTH_TOKEN. Either way the same fenced direct run
         required: false
       SEED_WEBHOOK_SECRET:
-        description: Shared secret SEED uses to check that a result really came from this workflow (optional)
+        description: Shared secret that signs each result sent to SEED. Without it no result is posted (SEED then reads the result from GitHub)
         required: false
     outputs:
       status:
@@ -79,13 +90,12 @@ on:
 
 jobs:
   edit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 35 for the edit as before, plus up to two rounds of pictures (4 each) and
     # looks (8 each) and one check after each look that may cut crops again
     timeout-minutes: 65
     permissions:
       contents: write
-      id-token: write
     outputs:
       status: ${{ steps.finish.outputs.status }}
       commit: ${{ steps.finish.outputs.commit }}
@@ -97,10 +107,23 @@ jobs:
         env:
           TOKEN_SET: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           API_KEY_SET: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          SIGNING_SECRET_SET: ${{ secrets.SEED_WEBHOOK_SECRET != '' }}
+          STARTED_BY: ${{ github.triggering_actor }}
+          CLAUDE_MODEL: ${{ inputs.model }}
         run: |
-          # SEED's result address is private, and this log is public. It is read
-          # from the run's event file (never from env, which the log prints) and
-          # masked so it can't show up later in the log either.
+          set -euo pipefail
+          work="$RUNNER_TEMP/seed"
+          mkdir -p "$work"
+          # Stops the run before anything is downloaded, with a sentence the owner
+          # can read (SEED shows the summary)
+          stop() {
+            printf '%s\n' "$1" > "$work/summary.md"
+            echo "::error::$2"
+            exit 1
+          }
+          # SEED's result address is private. It is read from the run's event file
+          # (never from env, which the log prints) and masked so it can't show up
+          # later in the log either. Only whether there is one is written down.
           python3 - <<'PY'
           import json, os
           try:
@@ -114,29 +137,48 @@ jobs:
               token = url.rstrip("/").rsplit("/", 1)[-1]
               if len(token) >= 8:
                   print("::add-mask::" + token)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("has_callback=%s\n" % ("true" if url else "false"))
           PY
+          # Runs must be started by a person (SEED starts them as the GitHub account
+          # its integration was connected with), never by a bot.
+          case "$STARTED_BY" in
+            *"[bot]")
+              stop "This change was started by an automatic account, not a person, so the site builder didn't run. Send the request from SEED." \
+                "Runs started by a bot account are refused" ;;
+          esac
+          # Only a plain model name, checked here before anything is downloaded and
+          # again in run.sh, where it is passed as one argument, never through a shell
+          model_re='^[A-Za-z0-9][A-Za-z0-9._:@-]{0,99}(\[[0-9a-z]{1,8}\])?$'
+          if [ -n "$CLAUDE_MODEL" ] && ! [[ "$CLAUDE_MODEL" =~ $model_re ]]; then
+            stop "The model set for this website isn't a model name the site builder knows, so nothing was changed. Pick a model from the list in SEED's website settings and send the request again." \
+              "The model input has characters a model name can't have, so the run stops here"
+          fi
           # Either sign-in works: the API key wins when both are there. Only the
-          # kind of sign-in is ever written down, never any part of a value.
-          # The output signin picks which Claude steps run below: api_key runs
-          # the direct `claude -p` steps, plan_token the GitHub Action steps.
+          # kind of sign-in is ever written down, never any part of a value. Both
+          # run the same fenced direct run (run.sh).
           if [ "$API_KEY_SET" = "true" ]; then
-            signin="API key (direct run)"
+            signin="API key"
             echo "signin=api_key" >> "$GITHUB_OUTPUT"
           elif [ "$TOKEN_SET" = "true" ]; then
             signin="plan token"
             echo "signin=plan_token" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::This repo can't see a Claude sign-in: neither the ANTHROPIC_API_KEY nor the CLAUDE_CODE_OAUTH_TOKEN secret is available. In the organization's Settings, open Secrets and variables, then Actions, edit the secret you use, set Repository access to All repositories (or a list that includes this site's repository), and check that the site's caller workflow passes it on."
-            exit 1
+            stop "The site builder can't sign in to Claude for this website, so nothing was changed. CSOS has been told what to fix." \
+              "This repo can't see a Claude sign-in: neither the ANTHROPIC_API_KEY nor the CLAUDE_CODE_OAUTH_TOKEN secret is available. In the organization's Settings, open Secrets and variables, then Actions, edit the secret you use, add this site's repository to its Repository access, and check that the site's caller workflow passes it on."
           fi
-          echo "Claude signs in with the $signin."
+          echo "Claude signs in with the $signin (direct run)."
+          # Results are only ever sent to SEED signed
+          if [ "$(grep -c '^has_callback=true$' "$GITHUB_OUTPUT" || true)" != 0 ] && [ "$SIGNING_SECRET_SET" != "true" ]; then
+            echo "::warning::The result will not be sent to SEED: this site's caller does not pass SEED_WEBHOOK_SECRET. SEED still reads the result from GitHub."
+          fi
           # When the job began, so the look at the pictures can stay out of the
           # way of the job's time limit
           date +%s > "$RUNNER_TEMP/job-started"
-          echo "Claude sign-in for this run: $signin" >> "$GITHUB_STEP_SUMMARY"
+          echo "Claude sign-in for this run: $signin (direct run)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check out the preview branch
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (v6.1.0)
         with:
           ref: preview
           fetch-depth: 0
@@ -164,8 +206,12 @@ jobs:
           unset auth FETCH_TOKEN
           if git merge-base --is-ancestor origin/main HEAD; then
             echo "preview already includes everything on main"
-          else
-            git merge --no-edit -m "Bring preview up to date with the live site" origin/main
+          elif ! git merge --no-edit -m "Bring preview up to date with the live site" origin/main; then
+            git merge --abort || true
+            mkdir -p "$RUNNER_TEMP/seed"
+            echo "The live site and the preview both changed the same part of a page, so the site builder couldn't start this change. Approve or discard the preview in SEED first, then send the request again." > "$RUNNER_TEMP/seed/summary.md"
+            echo "::error::main and preview conflict, so the edit can't start"
+            exit 1
           fi
           # Git as it is now, before Claude runs, kept outside Claude's reach: its
           # settings, and where HEAD points. Every later step that runs git sources
@@ -203,7 +249,20 @@ jobs:
           export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false GIT_CONFIG_KEY_2=core.commitGraph GIT_CONFIG_VALUE_2=false
           SH
 
-      - name: Save the request and download images
+      # Only when the caller still passes what the owner sent on to this workflow
+      # (older callers). GitHub then prints it in this run's "Inputs" group, so
+      # the run says which caller change stops that. Only true or false is used
+      # here, never the values.
+      - name: Note an older caller
+        if: inputs.request != '' || inputs.history != '' || inputs.screenshots != '' || inputs.attachments != ''
+        run: |
+          echo "::warning::This site's caller still passes request, history, screenshots or attachments on to the shared workflow, so GitHub prints them in the run log. Update the caller as the site-tools README says (\"The caller\"): the shared workflow reads them from the run's own inputs."
+
+      # Fallback for a run that has no request among its own inputs (a caller
+      # started by something other than "Run workflow"; none exists today): the
+      # values the caller passed are used. They go to files, never to Claude's env.
+      - name: Use the request the caller passed
+        if: github.event.inputs.request == ''
         env:
           REQUEST: ${{ inputs.request }}
           HISTORY: ${{ inputs.history }}
@@ -211,13 +270,27 @@ jobs:
           ATTACHMENTS: ${{ inputs.attachments }}
         run: |
           set -euo pipefail
+          given="$RUNNER_TEMP/seed-given"
+          mkdir -p "$given"
+          printf '%s' "$REQUEST" > "$given/request"
+          printf '%s' "$HISTORY" > "$given/history"
+          printf '%s' "$SCREENSHOTS" > "$given/screenshots"
+          printf '%s' "$ATTACHMENTS" > "$given/attachments"
+          echo "This run has no request among its own inputs, so the values its caller passed are used."
+
+      # What the owner sent is read from the run's own inputs in the event file
+      # (or the fallback files above) and written straight into the run folder,
+      # never into env, which the log prints. The log shows counts and sizes only:
+      # no request text, no file names, no addresses.
+      - name: Save the request and download files
+        run: |
+          set -euo pipefail
           work="$RUNNER_TEMP/seed"
           mkdir -p "$work/screenshots" "$RUNNER_TEMP/seed-images"
           # Every problem with a file is also told to the owner, one plain sentence
           # each (added to the summary at the end). The master list is kept outside
           # the folder Claude may write to; Claude gets a copy to read.
-          notes="$RUNNER_TEMP/seed-images/notes.md"
-          : > "$notes"
+          : > "$RUNNER_TEMP/seed-images/notes.md"
           # Which pictures the site had before this run, for the last check before
           # the commit (path and sha256 of each)
           python3 - "$RUNNER_TEMP/seed-images/before.json" <<'PY'
@@ -233,98 +306,421 @@ jobs:
           json.dump(seen, open(sys.argv[1], "w"))
           PY
           # The files this run put on the site, for the picture step that follows
-          downloaded="$RUNNER_TEMP/seed-images/downloaded.txt"
-          : > "$downloaded"
-          printf '%s\n' "$REQUEST" > "$work/request.md"
-          printf '%s\n' "${HISTORY:-(none)}" > "$work/history.md"
+          : > "$RUNNER_TEMP/seed-images/downloaded.txt"
           safe_id=$(printf '%s' "$REQUEST_ID" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-40)
           echo "SAFE_ID=$safe_id" >> "$GITHUB_ENV"
+          python3 - "$safe_id" <<'SAVEPY'
+          # Saves what the owner sent for this run and downloads their files. No AI runs
+          # here. Unit tests: .github/scripts/test_edit_scripts.py (they take this script
+          # from between the SAVEPY lines of claude-edit.yml).
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import urllib.parse
+          import xml.parsers.expat
 
-          ext_for() {
-            case "$(file --brief --mime-type "$1")" in
-              image/png) echo png ;;
-              image/jpeg) echo jpg ;;
-              image/webp) echo webp ;;
-              image/gif) echo gif ;;
-              image/svg+xml) echo svg ;;
-              application/pdf) echo pdf ;;
-              *) echo "" ;;
-            esac
+          # SEED's upload hosts, the only places files are fetched from. Fixed here on
+          # purpose: changing the list is a reviewed pull request, never a run input.
+          UPLOAD_HOST = re.compile(r"(eu-)?uploads\.zite\.com")
+          SCREENSHOT_MOST = 26214400
+          ATTACHMENT_MOST = 62914560
+          # Files kept exactly as sent get fixed limits (they protect the build)
+          AS_SENT_MOST = {"pdf": 20000000, "gif": 5000000, "svg": 500000}
+          AS_SENT_WORDS = {"pdf": "20 MB a PDF", "gif": "5 MB a GIF picture", "svg": "500 KB an SVG drawing"}
+          EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
+                 "image/svg+xml": "svg", "application/pdf": "pdf"}
+
+
+          def upload_url(text):
+              """The address to fetch, rebuilt from its parts, or None when it isn't a
+              plain https address on SEED's upload host (no user, password or port)."""
+              if not text or len(text) > 2000 or re.search(r"[\s\\\x00-\x1f\x7f]", text):
+                  return None
+              try:
+                  parts = urllib.parse.urlsplit(text)
+                  port = parts.port
+              except ValueError:
+                  return None
+              host = parts.hostname or ""
+              if parts.scheme != "https" or port is not None or parts.netloc.lower() != host:
+                  return None
+              if not UPLOAD_HOST.fullmatch(host):
+                  return None
+              return urllib.parse.urlunsplit(("https", host, parts.path or "/", parts.query, ""))
+
+
+          def parse_options(text):
+              """options from the run's inputs: a small JSON object. Unknown keys are
+              ignored; a bad value falls back to its default with a warning."""
+              options = {"svg": "clean"}
+              text = (text or "").strip()
+              if not text:
+                  return options, []
+              try:
+                  given = json.loads(text[:10000])
+              except ValueError:
+                  return options, ["options isn't valid JSON, so the defaults are used"]
+              if not isinstance(given, dict):
+                  return options, ["options must be a JSON object, so the defaults are used"]
+              warnings = []
+              svg = given.get("svg", "clean")
+              if svg in ("clean", "refuse"):
+                  options["svg"] = svg
+              else:
+                  warnings.append("options.svg must be clean or refuse, so clean is used")
+              return options, warnings
+
+
+          SVG_NS = "http://www.w3.org/2000/svg"
+          XLINK_NS = "http://www.w3.org/1999/xlink"
+          XML_NS = "http://www.w3.org/XML/1998/namespace"
+          # What design tools add for themselves. Browsers never draw it, so it may stay
+          # (its elements and attributes are still checked like any other).
+          EDITOR_NS = {
+              "http://www.inkscape.org/namespaces/inkscape",
+              "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd",
+              "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+              "http://creativecommons.org/ns#",
+              "http://purl.org/dc/elements/1.1/",
+              "http://ns.adobe.com/AdobeIllustrator/10.0/",
+              "http://www.bohemiancoding.com/sketch/ns",
           }
+          SVG_TAGS = set("""
+          svg g defs symbol use title desc metadata switch path rect circle ellipse line polyline polygon text tspan
+          textPath image style linearGradient radialGradient stop clipPath mask pattern marker filter feBlend
+          feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap
+          feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode
+          feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence
+          """.split())
+          SVG_ATTRS = set("""
+          id class style transform version baseProfile x y x1 y1 x2 y2 cx cy r rx ry fx fy fr width height viewBox
+          preserveAspectRatio d points pathLength fill fill-opacity fill-rule stroke stroke-width stroke-linecap
+          stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset stroke-opacity opacity clip-path
+          clip-rule mask filter font-family font-size font-size-adjust font-stretch font-weight font-style
+          font-variant text-anchor dominant-baseline alignment-baseline baseline-shift letter-spacing word-spacing
+          text-decoration writing-mode direction unicode-bidi dx dy rotate textLength lengthAdjust startOffset
+          method spacing side gradientUnits gradientTransform spreadMethod offset stop-color stop-opacity
+          patternUnits patternContentUnits patternTransform clipPathUnits maskUnits maskContentUnits markerWidth
+          markerHeight markerUnits refX refY orient marker-start marker-mid marker-end display visibility overflow
+          color color-interpolation color-interpolation-filters color-rendering shape-rendering text-rendering
+          image-rendering vector-effect paint-order mix-blend-mode isolation enable-background filterUnits
+          primitiveUnits in in2 result stdDeviation edgeMode mode operator k1 k2 k3 k4 values type tableValues
+          slope intercept amplitude exponent flood-color flood-opacity lighting-color surfaceScale diffuseConstant
+          specularConstant specularExponent kernelMatrix kernelUnitLength order divisor bias targetX targetY
+          preserveAlpha radius scale xChannelSelector yChannelSelector baseFrequency numOctaves seed stitchTiles
+          azimuth elevation z pointsAtX pointsAtY pointsAtZ limitingConeAngle requiredFeatures requiredExtensions
+          systemLanguage focusable role aria-label aria-hidden aria-labelledby aria-describedby tabindex lang media
+          href
+          """.split())
+          # The tags whose link may point inside the file (to an id), and image, whose
+          # link may only be a picture written into the file itself
+          INSIDE_LINK_TAGS = {"use", "textPath", "linearGradient", "radialGradient", "pattern", "filter"}
+          INSIDE_LINK = re.compile(r"#[A-Za-z_][A-Za-z0-9_.:-]{0,200}")
+          IMAGE_LINK = re.compile(r"data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+")
+          GOOD_URL = re.compile(r"url\(\s*(['\"]?)#[a-z0-9_.:-]+\1\s*\)")
 
-          # The address lists are read line by line with globbing off, so no address
-          # can expand into file names. Only https:// addresses are fetched.
-          set -f
-          n=0
-          while IFS= read -r url; do
-            [ -n "$url" ] || continue
-            n=$((n + 1))
-            case "$url" in
-              https://*) ;;
-              *) echo "::warning::Screenshot $n's address doesn't begin with https://, so it was skipped"
-                 echo "Reference image $n's address doesn't begin with https://, so it wasn't used." >> "$notes"
-                 continue ;;
-            esac
-            tmp="$work/screenshots/download-$n"
-            if curl -fsSL --max-time 60 --max-filesize 26214400 -o "$tmp" "$url"; then
-              ext=$(ext_for "$tmp")
-              case "$ext" in
-                png|jpg|webp|gif) mv "$tmp" "$work/screenshots/screenshot-$n.$ext" ;;
-                *) rm -f "$tmp"; echo "::warning::Screenshot $n isn't an image, so it was skipped"
-                   echo "Reference image $n wasn't a picture the site builder can open, so it wasn't used." >> "$notes" ;;
-              esac
-            else
-              echo "::warning::Couldn't download screenshot $n"
-              echo "Reference image $n couldn't be downloaded (it may be over 25 MB, or its link may have expired), so it wasn't used." >> "$notes"
-            fi
-          done < <(printf '%s\n' "$SCREENSHOTS" | tr ', \t\r' '\n\n\n\n')
 
-          # An attachment URL may end in #name=<file name> (URL-encoded) to say
-          # what the file should be called; otherwise the URL's own name is used.
-          n=0
-          while IFS= read -r item; do
-            [ -n "$item" ] || continue
-            n=$((n + 1))
-            url="${item%%#*}"
-            case "$url" in
-              https://*) ;;
-              *) echo "::warning::Attachment $n's address doesn't begin with https://, so it was skipped"
-                 echo "File number $n's address doesn't begin with https://, so it was left out." >> "$notes"
-                 continue ;;
-            esac
-            wanted=""
-            case "$item" in *"#name="*) wanted="${item##*#name=}" ;; esac
-            dest_dir="site/assets/uploads/$safe_id"
-            mkdir -p "$dest_dir"
-            name=$(python3 -c 'import re, sys, urllib.parse; s = re.sub(r"[^a-z0-9._-]+", "-", urllib.parse.unquote(sys.argv[1]).lower()); print(re.sub(r"-*\.-*", ".", s).strip("-.")[:80])' "${wanted:-$(basename "${url%%\?*}")}")
-            case "$name" in *.*) base="${name%.*}" ;; *) base="$name" ;; esac
-            [ -n "$base" ] || base="file-$n"
-            tmp="$RUNNER_TEMP/attachment-$n"
-            if curl -fsSL --max-time 180 --max-filesize 62914560 -o "$tmp" "$url"; then
-              ext=$(ext_for "$tmp")
-              if [ -z "$ext" ]; then
-                case "$(file --brief --mime-type "$tmp")" in
-                  image/heic|image/heif)
-                    echo "The file ${name:-number $n} is an iPhone HEIC photo, which the site builder can't read yet. Send it as a JPEG." >> "$notes" ;;
-                  *)
-                    echo "The file ${name:-number $n} isn't a picture or PDF the site builder can use, so it was left out. Send photos as JPEG or PNG." >> "$notes" ;;
-                esac
-                rm -f "$tmp"
-                echo "::warning::Attachment $n isn't an image or PDF, so it was skipped"
-                continue
-              fi
-              [ ! -e "$dest_dir/$base.$ext" ] || base="$base-$n"
-              mv "$tmp" "$dest_dir/$base.$ext"
-              printf '%s\n' "$dest_dir/$base.$ext" >> "$downloaded"
-            else
-              rm -f "$tmp"
-              echo "::warning::Couldn't download attachment $n"
-              echo "The file ${name:-number $n} couldn't be downloaded (it may be over 60 MB, or its link may have expired), so it was left out." >> "$notes"
-            fi
-          done < <(printf '%s\n' "$ATTACHMENTS" | tr ', \t\r' '\n\n\n\n')
-          set +f
-          ls -la "$work/screenshots" 2>/dev/null || true
-          ls -la "site/assets/uploads/$safe_id" 2>/dev/null || true
+          def css_problem(text):
+              """Why a style isn't allowed in a website drawing, or None"""
+              text = re.sub(r"/\*.*?\*/", "", text, flags=re.S).lower()
+              if "\\" in text or "/*" in text:
+                  return "a style uses escapes or an open comment"
+              for bad in ("@import", "@font-face", "expression(", "javascript:", "behavior", "-moz-binding", "image-set(", "src("):
+                  if bad in text:
+                      return "a style loads or runs something"
+              if text.count("url(") != len(GOOD_URL.findall(text)):
+                  return "a style points outside the file"
+              return None
+
+
+          def svg_problem(data):
+              """Why an SVG drawing isn't clean enough for a website, or None when it is.
+              Fails closed: anything it can't read is a problem."""
+              if not isinstance(data, bytes) or not data:
+                  return "the file is empty"
+              low = data.lower()
+              if b"<!doctype" in low or b"<!entity" in low:
+                  return "it has a DOCTYPE or an entity"
+              start = 3 if data.startswith(b"\xef\xbb\xbf") else 0
+              head = data[start:].lstrip()
+              if head.startswith(b"<?xml"):
+                  end = head.find(b"?>")
+                  if end < 0:
+                      return "its XML declaration doesn't end"
+                  head = head[end + 2:]
+              if b"<?" in head:
+                  return "it has a processing instruction"
+              problems = []
+              stack = []
+              style_text = []
+
+              def stop(why):
+                  def handler(*args):
+                      problems.append(why)
+                      raise ValueError(why)
+                  return handler
+
+              def split(name):
+                  return name.split(" ", 1) if " " in name else ("", name)
+
+              def start_element(name, attrs):
+                  ns, tag = split(name)
+                  if not stack and (ns, tag) != (SVG_NS, "svg"):
+                      stop("its top element isn't an SVG drawing")()
+                  if ns == SVG_NS:
+                      if tag not in SVG_TAGS:
+                          stop("it has a <%s> element" % tag[:40])()
+                  elif ns not in EDITOR_NS:
+                      stop("it has an element from another kind of document")()
+                  for key, value in attrs.items():
+                      ans, aname = split(key)
+                      value = str(value)
+                      if ans == XLINK_NS and aname == "href" or (ans == "" and aname == "href"):
+                          if ns == SVG_NS and tag in INSIDE_LINK_TAGS and INSIDE_LINK.fullmatch(value.strip()):
+                              continue
+                          if ns == SVG_NS and tag == "image" and IMAGE_LINK.fullmatch(value.strip()):
+                              continue
+                          stop("it has a link that leaves the file")()
+                      if ans == "":
+                          if ns == SVG_NS and aname not in SVG_ATTRS:
+                              stop("it has an attribute %s" % aname[:40])()
+                      elif ans == XML_NS:
+                          if aname not in ("space", "lang"):
+                              stop("it has an attribute xml:%s" % aname[:40])()
+                      elif ans not in EDITOR_NS:
+                          stop("it has an attribute from another kind of document")()
+                      lowered = value.lower()
+                      if aname.lower().startswith("on") or "javascript:" in lowered or "data:" in lowered:
+                          stop("an attribute runs or loads something")()
+                      if aname == "style" or "url(" in lowered or "@import" in lowered:
+                          why = css_problem(value)
+                          if why:
+                              stop(why)()
+                  stack.append((ns, tag))
+                  if (ns, tag) == (SVG_NS, "style"):
+                      style_text.clear()
+
+              def end_element(name):
+                  ns, tag = stack.pop()
+                  if (ns, tag) == (SVG_NS, "style"):
+                      why = css_problem("".join(style_text))
+                      if why:
+                          stop(why)()
+
+              def characters(text):
+                  if stack and stack[-1] == (SVG_NS, "style"):
+                      style_text.append(text)
+
+              parser = xml.parsers.expat.ParserCreate(namespace_separator=" ")
+              parser.SetParamEntityParsing(xml.parsers.expat.XML_PARAM_ENTITY_PARSING_NEVER)
+              parser.StartDoctypeDeclHandler = stop("it has a DOCTYPE")
+              parser.EntityDeclHandler = stop("it has an entity")
+              parser.UnparsedEntityDeclHandler = stop("it has an entity")
+              parser.NotationDeclHandler = stop("it has a notation")
+              parser.ProcessingInstructionHandler = stop("it has a processing instruction")
+              parser.ExternalEntityRefHandler = stop("it has an outside entity")
+              parser.SkippedEntityHandler = stop("it has an unknown entity")
+              parser.StartElementHandler = start_element
+              parser.EndElementHandler = end_element
+              parser.CharacterDataHandler = characters
+              try:
+                  parser.Parse(data, True)
+              except ValueError:
+                  pass
+              except Exception:
+                  return problems[0] if problems else "it couldn't be read as a drawing"
+              if problems:
+                  return problems[0]
+              if stack:
+                  return "it couldn't be read as a drawing"
+              return None
+
+
+          def safe_name(text):
+              s = re.sub(r"[^a-z0-9._-]+", "-", urllib.parse.unquote(text).lower())
+              return re.sub(r"-*\.-*", ".", s).strip("-.")[:80]
+
+
+          def size_words(n):
+              return "%.1f MB" % (n / 1000000) if n >= 1000000 else "%d KB" % round(n / 1000)
+
+
+          def fetch(url, dest, most, seconds):
+              """Downloads one file over https from the address as given: no redirect is
+              followed and only an answer of 200 counts. Returns (ok, what) where what is
+              the HTTP answer code and curl's exit code, for the log (never the address)."""
+              try:
+                  done = subprocess.run(
+                      ["curl", "--silent", "--fail", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
+                       "--max-time", str(seconds), "--max-filesize", str(most), "--output", dest,
+                       "--write-out", "%{http_code}", "--url", url],
+                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=seconds + 30)
+                  code, rc = done.stdout.strip()[:3], done.returncode
+              except Exception:
+                  code, rc = "000", -1
+              ok = rc == 0 and code == "200" and os.path.isfile(dest) and 0 < os.path.getsize(dest) <= most
+              if not ok:
+                  try:
+                      os.remove(dest)
+                  except OSError:
+                      pass
+              return ok, "HTTP %s, curl exit %s" % (code or "000", rc)
+
+
+          def mime_of(path):
+              try:
+                  return subprocess.run(["file", "--brief", "--mime-type", path], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, timeout=30).stdout.strip()
+              except Exception:
+                  return ""
+
+
+          def items_of(text):
+              return [i for i in re.split(r"[,\s]+", text or "") if i]
+
+
+          def main():
+              temp = os.environ["RUNNER_TEMP"]
+              safe_id = sys.argv[1]
+              work = os.path.join(temp, "seed")
+              tools = os.path.join(temp, "seed-images")
+              notes_path = os.path.join(tools, "notes.md")
+              given = os.path.join(temp, "seed-given")
+              try:
+                  with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                      inputs = json.load(f).get("inputs") or {}
+              except Exception:
+                  inputs = {}
+              if not isinstance(inputs, dict):
+                  inputs = {}
+              own = bool(str(inputs.get("request") or "").strip())
+
+              def value(name):
+                  if own:
+                      return str(inputs.get(name) or "")
+                  try:
+                      with open(os.path.join(given, name), encoding="utf-8") as f:
+                          return f.read()
+                  except OSError:
+                      return ""
+
+              def note(sentence):
+                  with open(notes_path, "a", encoding="utf-8") as f:
+                      f.write(sentence + "\n")
+
+              request = value("request")
+              if not request.strip():
+                  with open(os.path.join(work, "summary.md"), "w", encoding="utf-8") as f:
+                      f.write("There was no change request in this run, so nothing was changed.\n")
+                  print("::error::The run has no request")
+                  sys.exit(1)
+              with open(os.path.join(work, "request.md"), "w", encoding="utf-8") as f:
+                  f.write(request + "\n")
+              with open(os.path.join(work, "history.md"), "w", encoding="utf-8") as f:
+                  f.write((value("history") or "(none)") + "\n")
+              print("The request came from %s: %d characters, history %d characters." % (
+                  "the run's own inputs" if own else "the caller", len(request), len(value("history"))))
+
+              options, warnings = parse_options(str(inputs.get("options") or ""))
+              for w in warnings:
+                  print("::warning::" + w)
+              with open(os.path.join(tools, "options.json"), "w", encoding="utf-8") as f:
+                  json.dump(options, f)
+              print("Options: svg %s" % options["svg"])
+
+              used = left = 0
+              for n, item in enumerate(items_of(value("screenshots")), 1):
+                  url = upload_url(item.split("#", 1)[0])
+                  if not url:
+                      note("Reference image %d is not a SEED upload, so it wasn't used. Add the file in SEED." % n)
+                      print("Reference image %d: not on SEED's upload host, left out" % n)
+                      left += 1
+                      continue
+                  tmp = os.path.join(work, "screenshots", "download-%d" % n)
+                  ok, what = fetch(url, tmp, SCREENSHOT_MOST, 60)
+                  if not ok:
+                      note("Reference image %d couldn't be downloaded (it may be over 25 MB, or its link may have expired), so it wasn't used." % n)
+                      print("Reference image %d: download failed (%s)" % (n, what))
+                      left += 1
+                      continue
+                  ext = EXT.get(mime_of(tmp), "")
+                  if ext in ("png", "jpg", "webp", "gif"):
+                      os.replace(tmp, os.path.join(work, "screenshots", "screenshot-%d.%s" % (n, ext)))
+                      used += 1
+                  else:
+                      os.remove(tmp)
+                      note("Reference image %d wasn't a picture the site builder can open, so it wasn't used." % n)
+                      left += 1
+              print("Reference images: %d used, %d left out." % (used, left))
+
+              saved = left = total = 0
+              dest_dir = os.path.join("site", "assets", "uploads", safe_id)
+              with open(os.path.join(tools, "downloaded.txt"), "a", encoding="utf-8") as listed:
+                  for n, item in enumerate(items_of(value("attachments")), 1):
+                      raw = item.split("#", 1)[0]
+                      wanted = item.split("#name=", 1)[1] if "#name=" in item else ""
+                      name = safe_name(wanted or os.path.basename(raw.split("?", 1)[0]))
+                      shown = name or "number %d" % n
+                      base = name.rsplit(".", 1)[0] if "." in name else name
+                      base = base or "file-%d" % n
+                      url = upload_url(raw)
+                      if not url:
+                          note("The file %s is not a SEED upload, so it was left out. Add the file in SEED." % shown)
+                          print("Attachment %d: not on SEED's upload host, left out" % n)
+                          left += 1
+                          continue
+                      tmp = os.path.join(temp, "attachment-%d" % n)
+                      ok, what = fetch(url, tmp, ATTACHMENT_MOST, 180)
+                      if not ok:
+                          note("The file %s couldn't be downloaded (it may be over 60 MB, or its link may have expired), so it was left out." % shown)
+                          print("Attachment %d: download failed (%s)" % (n, what))
+                          left += 1
+                          continue
+                      mime = mime_of(tmp)
+                      ext = EXT.get(mime, "")
+                      size = os.path.getsize(tmp)
+                      why = ""
+                      if not ext:
+                          if mime in ("image/heic", "image/heif"):
+                              note("The file %s is an iPhone HEIC photo, which the site builder can't read yet. Send it as a JPEG." % shown)
+                          else:
+                              note("The file %s isn't a picture or PDF the site builder can use, so it was left out. Send photos as JPEG or PNG." % shown)
+                          why = "not a picture or PDF"
+                      elif ext in AS_SENT_MOST and size > AS_SENT_MOST[ext]:
+                          note("The file %s is %s, over the %s may be on a website, so it was left out." % (shown, size_words(size), AS_SENT_WORDS[ext]))
+                          why = "over the size limit for its kind"
+                      elif ext == "svg" and options["svg"] == "refuse":
+                          note("The file %s is an SVG drawing, and this website takes pictures only, so it was left out. Send it as a PNG." % shown)
+                          why = "SVG drawings are refused for this website"
+                      elif ext == "svg":
+                          with open(tmp, "rb") as f:
+                              problem = svg_problem(f.read())
+                          if problem:
+                              note("The file %s has parts a website file may not have, so it was left out. Send it as a PNG." % shown)
+                              why = "SVG not clean: " + problem
+                      if why:
+                          os.remove(tmp)
+                          print("Attachment %d: left out (%s)" % (n, why))
+                          left += 1
+                          continue
+                      os.makedirs(dest_dir, exist_ok=True)
+                      if os.path.lexists(os.path.join(dest_dir, "%s.%s" % (base, ext))):
+                          base = "%s-%d" % (base, n)
+                      dest = os.path.join(dest_dir, "%s.%s" % (base, ext))
+                      shutil.move(tmp, dest)
+                      listed.write(dest.replace(os.sep, "/") + "\n")
+                      saved += 1
+                      total += size
+                      print("Attachment %d: saved, %s, %s" % (n, ext.upper(), size_words(size)))
+              print("Files: %d saved (%s), %d left out." % (saved, size_words(total), left))
+
+
+          if __name__ == "__main__":
+              main()
+          SAVEPY
 
       # No AI in this step. It makes web-size copies of the attached photos with
       # sharp (pinned below, installed under RUNNER_TEMP, never into the site),
@@ -399,7 +795,7 @@ jobs:
           function note(sentence) {
             const line = clean(sentence);
             fs.appendFileSync(NOTES, line + '\n');
-            log('Note for the owner: ' + line);
+            log('A note for the owner was added.');
           }
           function shown(name) {
             return clean(name).replace(/[^A-Za-z0-9._ -]/g, '').slice(0, 80) || 'a picture';
@@ -1240,8 +1636,38 @@ jobs:
               ;;
             cleanup)
               set -uo pipefail
-              if [ -s "$tools/images.js" ]; then
-                node "$tools/images.js" cleanup || echo "::warning::The clean-up of unused copies stopped early"
+              if [ -s "$tools/images.js" ] && node "$tools/images.js" cleanup; then
+                exit 0
+              fi
+              # The clean-up stopped early: every file this run downloaded and kept
+              # as sent (GIF, SVG, PDF) that no page names is taken out, so nothing
+              # is published by itself. If even that fails, nothing is saved.
+              echo "::warning::The clean-up of unused copies stopped early, so files sent as they are that no page names are taken out"
+              if ! python3 - "$tools/downloaded.txt" "$tools/notes.md" <<'PY'
+          import os, re, sys
+          listed = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+          text = ""
+          for root, dirs, files in os.walk("site"):
+              for name in files:
+                  path = os.path.join(root, name)
+                  if re.search(r"\.(html?|css|js|xml|txt|json|webmanifest|svg)$", name, re.I) and not os.path.islink(path) and os.path.getsize(path) <= 5000000:
+                      text += open(path, encoding="latin-1").read() + "\n"
+          text += re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), text)
+          for path in listed:
+              if not re.search(r"\.(gif|svg|pdf)$", path, re.I) or not os.path.lexists(path):
+                  continue
+              name = os.path.basename(path)
+              if name in text:
+                  continue
+              os.remove(path)
+              print("Removed a file sent as it was that no page names")
+              with open(sys.argv[2], "a", encoding="utf-8") as f:
+                  f.write("The file %s was not used on any page, so it was not added.\n" % re.sub(r"[^A-Za-z0-9._ -]", "", name)[:80])
+          PY
+              then
+                echo "The files you sent couldn't be checked before saving, so nothing was changed on the site this time. Send the request again." >> "$tools/notes.md"
+                echo "::error::The clean-up couldn't finish, so nothing is committed"
+                exit 1
               fi
               ;;
             guard)
@@ -1254,10 +1680,56 @@ jobs:
               ;;
           esac
           SH
+          # The exact packages the picture steps use (sharp here; playwright-core and
+          # sharp for the look below): versions and checksums fixed in this lockfile,
+          # installed with npm ci and no install scripts, under RUNNER_TEMP, never
+          # into the site. release-check.yml and look-test.yml take this same
+          # lockfile from here by its marker lines. To refresh: README, "Pins".
+          lock="$RUNNER_TEMP/seed-lock"
+          mkdir -p "$lock"
+          cat > "$lock/package-lock.json" <<'SEEDLOCK'
+          {"name": "seed-look", "lockfileVersion": 3, "requires": true, "packages": {
+            "": {"name":"seed-look","dependencies":{"playwright-core":"1.56.1","sharp":"0.35.5"}},
+            "node_modules/@emnapi/runtime": {"version":"1.11.3","resolved":"https://registry.npmjs.org/@emnapi/runtime/-/runtime-1.11.3.tgz","integrity":"sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==","license":"MIT","optional":true,"dependencies":{"tslib":"^2.4.0"}},
+            "node_modules/@img/colour": {"version":"1.1.0","resolved":"https://registry.npmjs.org/@img/colour/-/colour-1.1.0.tgz","integrity":"sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ==","license":"MIT","engines":{"node":">=18"}},
+            "node_modules/@img/sharp-darwin-arm64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-darwin-arm64/-/sharp-darwin-arm64-0.35.5.tgz","integrity":"sha512-QRUlFQ0WxvdWyqqG/WtI3iupfD5rBzmCHXSdPsY91sAtVtTo7Q4cb6zOccZ3gqEqkr0f1As1ehLqmEpDsRf+lg==","cpu":["arm64"],"license":"Apache-2.0","optional":true,"os":["darwin"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-darwin-arm64":"1.3.4"}},
+            "node_modules/@img/sharp-darwin-x64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-darwin-x64/-/sharp-darwin-x64-0.35.5.tgz","integrity":"sha512-+BR255RhDlpygUpOc/Jdt1nT6DQ3XG/ERo5wbcdOf5Q320dKtPCKPLR1LJs9VGXRaMa8l1uUa0tkCNOXiAxZUw==","cpu":["x64"],"license":"Apache-2.0","optional":true,"os":["darwin"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-darwin-x64":"1.3.4"}},
+            "node_modules/@img/sharp-freebsd-wasm32": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-freebsd-wasm32/-/sharp-freebsd-wasm32-0.35.5.tgz","integrity":"sha512-Y/z91nEZ4uIBX5X3nfTovjU9lHNKFYbL2lpHCLVNmXQK03VIZvXBBt0KxbPGp2SdGSF+2mQU4e+hQaWOt86iAw==","license":"Apache-2.0","optional":true,"os":["freebsd"],"dependencies":{"@img/sharp-wasm32":"0.35.5"},"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-darwin-arm64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-darwin-arm64/-/sharp-libvips-darwin-arm64-1.3.4.tgz","integrity":"sha512-5R89nBYiRdUlSWJxPhO+GVtaXzXSxKnRu/xqMn3KTA3L9EB9Oy/P+Nn2f2vlhPuUdy/Zusb2DarbyTpGCfEDuw==","cpu":["arm64"],"license":"LGPL-3.0-or-later","optional":true,"os":["darwin"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-darwin-x64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-darwin-x64/-/sharp-libvips-darwin-x64-1.3.4.tgz","integrity":"sha512-iR2OKH80yi0U+dUplyh3/xdpFvps6YkCwsXenIJxqxR1v9o+xtKTGbS9H7cps+2Vxjc8B1j96p75NmTGjIhtpQ==","cpu":["x64"],"license":"LGPL-3.0-or-later","optional":true,"os":["darwin"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-arm": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-arm/-/sharp-libvips-linux-arm-1.3.4.tgz","integrity":"sha512-LmRtTsOHuvM2+wlO2Db37dx5MiZhB0FvSunciw48YjdOkZz9KAiRbm8ujeMOA1INqmei5NapFxYEK1D1ZSidmw==","cpu":["arm"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-arm64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-arm64/-/sharp-libvips-linux-arm64-1.3.4.tgz","integrity":"sha512-Y3dgX/6lE2QhQb+Gxy0WZxfg9MEm/JBjamZpS2IklP7xIQoKN4hzAm7KcMVGtaVDt3neE9OKBC7vAfonA/Lr1A==","cpu":["arm64"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-ppc64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-ppc64/-/sharp-libvips-linux-ppc64-1.3.4.tgz","integrity":"sha512-Le6boB8Tai0Nis+gIxIpKx68UDVVIqdR8Tin5Yf1z2LJJQLDJvCDRqRu+jC2qCoD+eIomonmOwB4smBRxfVpYQ==","cpu":["ppc64"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-riscv64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-riscv64/-/sharp-libvips-linux-riscv64-1.3.4.tgz","integrity":"sha512-aHkkIEHPRdQEegJN20MLmGtxYD9R2wQr3Cwpddnu5+YKMt6Uzax7S9h5gpZTo8wyrGuZSlfQ63OevL5mTyOC7Q==","cpu":["riscv64"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-s390x": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-s390x/-/sharp-libvips-linux-s390x-1.3.4.tgz","integrity":"sha512-ra/mB6MikESDUO7Yg+Mi95bFBb9GsObURuhnOv3OqknjGe9sZrG8tCe9q0xSIGrtLgvgw0gKnFWcK4blSgQOuQ==","cpu":["s390x"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linux-x64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linux-x64/-/sharp-libvips-linux-x64-1.3.4.tgz","integrity":"sha512-GJ//SSXbnwSDes02umB3nDJLFcQzw8a18V8fyhqr6tV515tOEMdImjjxj1AoafMRz56F3PHgftnj1QEKSU1zkw==","cpu":["x64"],"libc":["glibc"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linuxmusl-arm64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linuxmusl-arm64/-/sharp-libvips-linuxmusl-arm64-1.3.4.tgz","integrity":"sha512-hvulFwtjUcagsis6BBxHwGFwWoNZjgYmULGVrZcyfNbjA8hKILbRxGg15/7w5HDyXHXUos/j6baAWqnCyQ2DWA==","cpu":["arm64"],"libc":["musl"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-libvips-linuxmusl-x64": {"version":"1.3.4","resolved":"https://registry.npmjs.org/@img/sharp-libvips-linuxmusl-x64/-/sharp-libvips-linuxmusl-x64-1.3.4.tgz","integrity":"sha512-6zXKeE/p39I1AmA3cJG35eyBGNqNddLnUXjhwBnsGjFPWqf5VKkDBEqaEkPDoTEtkxwi2vv8Tcr2mDyP4So7Fg==","cpu":["x64"],"libc":["musl"],"license":"LGPL-3.0-or-later","optional":true,"os":["linux"],"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-linux-arm": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-arm/-/sharp-linux-arm-0.35.5.tgz","integrity":"sha512-LEaXK2WdXVK5ykcw0buWyPMsmLLL2vpHLD6yrNSW+JGEL3BZPA4tpKN6iaMc4AxTTAoaX/sU1rOL51lcIz48ZQ==","cpu":["arm"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-arm":"1.3.4"}},
+            "node_modules/@img/sharp-linux-arm64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-arm64/-/sharp-linux-arm64-0.35.5.tgz","integrity":"sha512-LYVx5JTsOM2CBzmxreh+nl64/3H6Xb09iSLknqH47z2T2DFFxDeFLP5y4dJwe6H7uGQlHPyEEtIqyo3DYsRwdQ==","cpu":["arm64"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-arm64":"1.3.4"}},
+            "node_modules/@img/sharp-linux-ppc64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-ppc64/-/sharp-linux-ppc64-0.35.5.tgz","integrity":"sha512-QVxAAq8evVRI9ia2vqgwrmWucn5Dfv+JdWzj75pD8omHLPSP7f8p20O8jxzjCcuCEQEOtYOZUmX1hkiZ0kdevA==","cpu":["ppc64"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-ppc64":"1.3.4"}},
+            "node_modules/@img/sharp-linux-riscv64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-riscv64/-/sharp-linux-riscv64-0.35.5.tgz","integrity":"sha512-LtdreXguaavKODPIfzJ4kffx7UNt1omwtK0rch4EBbbSTXPnxWmYSayXdLJw0fJzQ97kHt1gL/yh4tvU+nCyRQ==","cpu":["riscv64"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-riscv64":"1.3.4"}},
+            "node_modules/@img/sharp-linux-s390x": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-s390x/-/sharp-linux-s390x-0.35.5.tgz","integrity":"sha512-UZasTOFiYzotTsGOCu42BfUzP6Tu6Do/947iRm1RsLKvlllxwGcn4RN27LibGWceix4Y+Pmw3jsnTcCQIgWjqA==","cpu":["s390x"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-s390x":"1.3.4"}},
+            "node_modules/@img/sharp-linux-x64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linux-x64/-/sharp-linux-x64-0.35.5.tgz","integrity":"sha512-SxFtLTeJInhAA9Q836kux2vZNeOBQEx658qvbboZScr0wIARym3IcGmW7KpVD5sbVg0Ojy+udFQdayYIZyoNog==","cpu":["x64"],"libc":["glibc"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linux-x64":"1.3.4"}},
+            "node_modules/@img/sharp-linuxmusl-arm64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linuxmusl-arm64/-/sharp-linuxmusl-arm64-0.35.5.tgz","integrity":"sha512-9HbMclmI1zlNkFRs3z9/eBtDjfD0sGlrX1z6b1qwmiFY5ElDLh4BC0LPBdVp7z1DXFiKlIcznf+ZlsuZzLxQqg==","cpu":["arm64"],"libc":["musl"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linuxmusl-arm64":"1.3.4"}},
+            "node_modules/@img/sharp-linuxmusl-x64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-linuxmusl-x64/-/sharp-linuxmusl-x64-0.35.5.tgz","integrity":"sha512-4KOphqB035HrVdqLZfCgMzzERrQkkzOwRhl4OAkRO1YCldbaFjySXMaK534Mo0V+LndnlJk+sbUyLeU0ULyD1A==","cpu":["x64"],"libc":["musl"],"license":"Apache-2.0","optional":true,"os":["linux"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-libvips-linuxmusl-x64":"1.3.4"}},
+            "node_modules/@img/sharp-wasm32": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-wasm32/-/sharp-wasm32-0.35.5.tgz","integrity":"sha512-Ptsga1su4tQx+LLF1ECS9U6nz5kmrXKo6XVbtR48Ke3ZRxxgaWBu7IDtEe1quo8hiupwm6WFqxVlXaSf7IINGQ==","license":"Apache-2.0 AND LGPL-3.0-or-later AND MIT","optional":true,"dependencies":{"@emnapi/runtime":"^1.11.3"},"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-webcontainers-wasm32": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-webcontainers-wasm32/-/sharp-webcontainers-wasm32-0.35.5.tgz","integrity":"sha512-hfhF/FmoQyTUkA0bIKFOtw536BQSeBMe6BF6QyWlrPxT754+TFLaZ7sKKTfvvM0yJgKgaYTwnFCIZ/GuDw5SUA==","cpu":["wasm32"],"license":"Apache-2.0","optional":true,"dependencies":{"@img/sharp-wasm32":"0.35.5"},"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-win32-arm64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-win32-arm64/-/sharp-win32-arm64-0.35.5.tgz","integrity":"sha512-X4t7g+7ZA5DKblCBEXGjUqqemj4vczING/5viFwAL8h4N3qYeyjwdCvRLHi4EdOUI+2Z7UFlp1VM+p/AuEtm6Q==","cpu":["arm64"],"license":"Apache-2.0 AND LGPL-3.0-or-later","optional":true,"os":["win32"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-win32-ia32": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-win32-ia32/-/sharp-win32-ia32-0.35.5.tgz","integrity":"sha512-5Zm82LoBc43nhwNybZlG7Y1KO//Zhsn306fQl29ZOuStHLGTo3BWL83q3cznX0poxSAMuYL1On/BHBxkBeKr6A==","cpu":["ia32"],"license":"Apache-2.0 AND LGPL-3.0-or-later","optional":true,"os":["win32"],"engines":{"node":"^20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/@img/sharp-win32-x64": {"version":"0.35.5","resolved":"https://registry.npmjs.org/@img/sharp-win32-x64/-/sharp-win32-x64-0.35.5.tgz","integrity":"sha512-x76eH0vEiHlcMQu8Y8IenntaACtddpT6W0wmXtWrnKcnKI7ME5DdgqhAD6SEWOEl1v2zDvkZDhFA9KnURwpfqg==","cpu":["x64"],"license":"Apache-2.0 AND LGPL-3.0-or-later","optional":true,"os":["win32"],"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"}},
+            "node_modules/detect-libc": {"version":"2.1.2","resolved":"https://registry.npmjs.org/detect-libc/-/detect-libc-2.1.2.tgz","integrity":"sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==","license":"Apache-2.0","engines":{"node":">=8"}},
+            "node_modules/playwright-core": {"version":"1.56.1","resolved":"https://registry.npmjs.org/playwright-core/-/playwright-core-1.56.1.tgz","integrity":"sha512-hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==","license":"Apache-2.0","bin":{"playwright-core":"cli.js"},"engines":{"node":">=18"}},
+            "node_modules/semver": {"version":"7.8.6","resolved":"https://registry.npmjs.org/semver/-/semver-7.8.6.tgz","integrity":"sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==","license":"ISC","bin":{"semver":"bin/semver.js"},"engines":{"node":">=10"}},
+            "node_modules/sharp": {"version":"0.35.5","resolved":"https://registry.npmjs.org/sharp/-/sharp-0.35.5.tgz","integrity":"sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g==","license":"Apache-2.0","dependencies":{"@img/colour":"^1.1.0","detect-libc":"^2.1.2","semver":"^7.8.5"},"engines":{"node":">=20.9.0"},"funding":{"url":"https://opencollective.com/libvips"},"optionalDependencies":{"@img/sharp-darwin-arm64":"0.35.5","@img/sharp-darwin-x64":"0.35.5","@img/sharp-freebsd-wasm32":"0.35.5","@img/sharp-libvips-darwin-arm64":"1.3.4","@img/sharp-libvips-darwin-x64":"1.3.4","@img/sharp-libvips-linux-arm":"1.3.4","@img/sharp-libvips-linux-arm64":"1.3.4","@img/sharp-libvips-linux-ppc64":"1.3.4","@img/sharp-libvips-linux-riscv64":"1.3.4","@img/sharp-libvips-linux-s390x":"1.3.4","@img/sharp-libvips-linux-x64":"1.3.4","@img/sharp-libvips-linuxmusl-arm64":"1.3.4","@img/sharp-libvips-linuxmusl-x64":"1.3.4","@img/sharp-linux-arm":"0.35.5","@img/sharp-linux-arm64":"0.35.5","@img/sharp-linux-ppc64":"0.35.5","@img/sharp-linux-riscv64":"0.35.5","@img/sharp-linux-s390x":"0.35.5","@img/sharp-linux-x64":"0.35.5","@img/sharp-linuxmusl-arm64":"0.35.5","@img/sharp-linuxmusl-x64":"0.35.5","@img/sharp-webcontainers-wasm32":"0.35.5","@img/sharp-win32-arm64":"0.35.5","@img/sharp-win32-ia32":"0.35.5","@img/sharp-win32-x64":"0.35.5"},"peerDependenciesMeta":{"@types/node":{"optional":true}}},
+            "node_modules/tslib": {"version":"2.9.1","resolved":"https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz","integrity":"sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==","license":"0BSD","optional":true}
+          }}
+          SEEDLOCK
+          node -e 'const fs = require("fs"); const l = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], JSON.stringify({ name: l.name, private: true, dependencies: l.packages[""].dependencies }) + "\n");' "$lock/package-lock.json" "$lock/package.json"
           ok=true
           if [ -s "$tools/downloaded.txt" ] || ls "$work"/screenshots/* > /dev/null 2>&1; then
-            printf '{"private": true}\n' > "$tools/package.json"
-            if ! (cd "$tools" && timeout 240 npm install --ignore-scripts --no-audit --no-fund --no-save --loglevel=error sharp@0.35.5); then
+            cp "$lock/package.json" "$lock/package-lock.json" "$tools/"
+            if ! (cd "$tools" && timeout 240 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error); then
               echo "::warning::Couldn't install the picture tool"
               ok=false
             elif ! timeout 480 node "$tools/images.js" prepare; then
@@ -1286,8 +1758,9 @@ jobs:
               done < "$tools/downloaded.txt"
             fi
           fi
-          cat "$work/attachments.md" 2>/dev/null || true
-          ls -la "site/assets/uploads/$SAFE_ID" 2>/dev/null || true
+          # Counts only: file names stay out of the log
+          echo "Files in this run's upload folder: $(find "site/assets/uploads/$SAFE_ID" -type f 2> /dev/null | wc -l)"
+          echo "Pictures listed for Claude: $(grep -c '^- ' "$work/attachments.md" 2> /dev/null || true)"
 
       - name: Write the instructions for this run
         run: |
@@ -1343,12 +1816,11 @@ jobs:
           } > "$work/prompt.md"
           cat "$work/prompt.md"
 
-      # Only with the API key. No AI and no key in this step: it installs Claude
-      # Code at a pinned version from a lockfile (exact version and checksum, no
-      # install scripts) under RUNNER_TEMP, never into site/, and writes run.sh,
-      # which the direct Claude steps below run.
+      # No AI and no sign-in in this step: it installs Claude Code at a pinned
+      # version from a lockfile (exact version and checksum, no install scripts)
+      # under RUNNER_TEMP, never into site/, and writes run.sh, which every Claude
+      # step below runs, with either sign-in.
       - name: Install Claude Code for the direct run
-        if: steps.setup.outputs.signin == 'api_key'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1528,9 +2000,9 @@ jobs:
             exit 1
           fi
           echo "Claude Code $version is installed for the direct run."
-          # run.sh <label> <prompt file> <most turns>: runs Claude Code headless
-          # with the API key, the same prompt, working folder, tools and turn limit
-          # as the GitHub Action step, and fails the step when the run fails.
+          # run.sh <label> <prompt file> <most turns>: runs Claude Code headless with
+          # the run's one sign-in (SIGNIN: api_key or plan_token), inside the fence
+          # below, and fails the step when the run fails.
           cat > "$dir/run.sh" <<'SH'
           set -uo pipefail
           dir="$RUNNER_TEMP/claude-direct"
@@ -1543,7 +2015,7 @@ jobs:
             echo "::error::The direct Claude run ($label) failed: $1"
             # A failed edit saves nothing, so SEED must not show a partial "I changed
             # X": the owner's summary becomes the reason. (A failed look is undone and
-            # the first pass's summary stays, as with the GitHub Action.)
+            # the first pass's summary stays.)
             if [ "$label" = main ]; then
               printf '%s\n' "The site builder couldn't finish this change ($1), so nothing was saved this time." > "$seed/summary.md" 2> /dev/null || true
             fi
@@ -1551,7 +2023,18 @@ jobs:
             exit 1
           }
           case "$label" in main|look-1|look-2) ;; *) label="?"; fail "run.sh needs main, look-1 or look-2" ;; esac
-          [ -n "${ANTHROPIC_API_KEY:-}" ] || fail "no API key reached this step"
+          # Exactly one sign-in reaches this step; Claude gets that one and no other
+          case "${SIGNIN:-}" in
+            api_key)
+              [ -n "${ANTHROPIC_API_KEY:-}" ] || fail "no API key reached this step"
+              [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || fail "two sign-ins reached this step"
+              drop=(-u CLAUDE_CODE_OAUTH_TOKEN) ;;
+            plan_token)
+              [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || fail "no plan token reached this step"
+              [ -z "${ANTHROPIC_API_KEY:-}" ] || fail "two sign-ins reached this step"
+              drop=(-u ANTHROPIC_API_KEY) ;;
+            *) fail "the sign-in must be api_key or plan_token" ;;
+          esac
           [ -x "$bin" ] || fail "Claude Code is not installed"
           [ -s "$prompt_file" ] || fail "the instructions file is missing"
           case "$turns" in ''|*[!0-9]*) fail "the turn limit must be a whole number" ;; esac
@@ -1566,12 +2049,15 @@ jobs:
           out="$dir/$label.jsonl"
           err="$dir/$label.err"
           mkdir -p "$home"
-          # The same tools as the GitHub Action step (Read, Edit, Write, Glob, Grep;
-          # no Bash, WebFetch or WebSearch), with reads held to the checkout and the
-          # run's own folder, writes held to site/ and the run's own folder, no MCP
-          # servers, and anything not allowed refused without asking. The process,
-          # file-descriptor and device paths (where the key could be read from the
-          # environment) are denied outright, in each spelling, for all three
+          # The fence, the same for both sign-ins. Five tools (Read, Edit, Write,
+          # Glob, Grep; no Bash, WebFetch or WebSearch). Reads: the checkout and the
+          # run folder, but not .git and not the owner's full-size originals.
+          # Writes: site/ and, in the run folder, only the summary, the crop list
+          # and each look's notes; never the scripts later steps run, which sit
+          # outside both (and are fingerprinted before Claude starts). No MCP
+          # servers; anything not allowed is refused without asking. The process,
+          # file-descriptor and device paths (where a sign-in could be read from
+          # the environment) are denied outright, in each spelling, for all three
           # reading tools; the permission check resolves symlinks and "..".
           # shellcheck disable=SC2054 # --tools takes one comma-separated word
           args=(-p "Read $prompt_file and follow the instructions in it."
@@ -1579,8 +2065,13 @@ jobs:
             --add-dir "$seed"
             --tools Read,Edit,Write,Glob,Grep
             --allowedTools "Read(./**)" "Glob(./**)" "Grep(./**)" "Read(/$seed/**)" "Glob(/$seed/**)" "Grep(/$seed/**)"
-              "Edit(./site/**)" "Write(./site/**)" "Edit(/$seed/**)" "Write(/$seed/**)"
+              "Edit(./site/**)" "Write(./site/**)"
+              "Edit(/$seed/summary.md)" "Write(/$seed/summary.md)" "Edit(/$seed/crops.json)" "Write(/$seed/crops.json)"
+              "Edit(/$seed/look-1/checked.md)" "Write(/$seed/look-1/checked.md)"
+              "Edit(/$seed/look-2/checked.md)" "Write(/$seed/look-2/checked.md)"
             --disallowedTools Bash WebFetch WebSearch
+              "Read(./.git/**)" "Read(./.git)" "Glob(./.git/**)" "Glob(./.git)" "Grep(./.git/**)" "Grep(./.git)"
+              "Read(/$seed/originals/**)" "Glob(/$seed/originals/**)" "Grep(/$seed/originals/**)"
               "Read(//proc/**)" "Read(//proc)" "Read(//dev/**)" "Read(//dev)" "Read(//sys/**)" "Read(//run/**)"
               "Glob(//proc/**)" "Glob(//proc)" "Glob(//dev/**)" "Glob(//dev)" "Glob(//sys/**)" "Glob(//run/**)"
               "Grep(//proc/**)" "Grep(//proc)" "Grep(//dev/**)" "Grep(//dev)" "Grep(//sys/**)" "Grep(//run/**)"
@@ -1590,13 +2081,13 @@ jobs:
             --output-format stream-json
             --verbose)
           [ -z "$model" ] || args+=(--model "$model")
-          echo "Claude Code runs directly with the API key ($label)."
-          # Claude gets the key and nothing else: no GitHub token, no OIDC request
-          # token, no plan token, no other API address; a fresh HOME; git that runs
-          # no hooks or fsmonitor program.
+          echo "Claude Code runs directly with the ${SIGNIN//_/ } ($label)."
+          # Claude gets its one sign-in and nothing else: no GitHub token, no OIDC
+          # request token, not the other sign-in, no other API address; a fresh
+          # HOME; git that runs no hooks or fsmonitor program.
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
-            -u GITHUB_TOKEN -u GH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_AUTH_TOKEN \
+            -u GITHUB_TOKEN -u GH_TOKEN "${drop[@]}" -u ANTHROPIC_AUTH_TOKEN -u SIGNIN \
             -u ANTHROPIC_BASE_URL -u CLAUDE_MODEL -u SEED_WEBHOOK_SECRET -u WEBHOOK_SECRET \
             HOME="$home" DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
             GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=2 \
@@ -1604,20 +2095,23 @@ jobs:
             GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false \
             "$bin" "${args[@]}" < /dev/null > "$out" 2> "$err"
           rc=$?
-          # What happened, for the log: tool calls, Claude's words and the result,
-          # with the key cut out of every line should it ever appear. Then a check
-          # that the key is in no file Claude could write.
+          # What happened, for the log: the start line, each tool with its path and
+          # the result, with the sign-in cut out of every line should it ever
+          # appear. Claude's own words stay out of the log (they can repeat the
+          # request); the summary is the owner's record. Then a check that the
+          # sign-in is in no file Claude could write.
           python3 - "$out" "$err" "$rc" "$dir/$label.reason" "$seed" <<'PY'
           import json, os, sys
           out, err, rc, reason_file, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
-          key = os.environ.get("ANTHROPIC_API_KEY", "")
+          keys = [k for k in (os.environ.get("ANTHROPIC_API_KEY", ""), os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")) if k]
           def clean(text, limit=400):
               text = str(text)
-              if key:
-                  text = text.replace(key, "[key removed]")
+              for key in keys:
+                  text = text.replace(key, "[sign-in removed]")
               text = " ".join(text.split())
               return text if len(text) <= limit else text[:limit] + "…"
           result = None
+          words = 0
           try:
               lines = open(out, encoding="utf-8", errors="replace").read().splitlines()
           except OSError:
@@ -1634,13 +2128,17 @@ jobs:
               elif kind == "assistant":
                   for c in (m.get("message") or {}).get("content") or []:
                       if c.get("type") == "text" and c.get("text", "").strip():
-                          print("Claude: " + clean(c["text"]))
+                          words += 1
                       elif c.get("type") == "tool_use":
                           i = c.get("input") or {}
-                          what = i.get("file_path") or i.get("path") or i.get("pattern") or ""
+                          # A path only; a search pattern can hold the request's words
+                          what = i.get("file_path") or i.get("path") or ""
+                          if i.get("pattern"):
+                              what = (what + " " if what else "") + "(a pattern of %d characters)" % len(str(i.get("pattern")))
                           print("Tool: %s %s" % (clean(c.get("name"), 40), clean(what, 200)))
               elif kind == "result":
                   result = m
+          print("Claude wrote %d messages (kept out of the log)." % words)
           reason = ""
           if result is None:
               tail = [clean(l, 300) for l in open(err, encoding="utf-8", errors="replace").read().splitlines()[-5:]] if os.path.exists(err) else []
@@ -1661,9 +2159,9 @@ jobs:
                       reason = clean(result.get("result") or first_error or result.get("subtype") or "exit code %d" % rc, 300)
                   if result.get("api_error_status"):
                       reason = "API answered %s: %s" % (result.get("api_error_status"), reason)
-          # The key must be in no file Claude could write: site/ and the run folder
+          # The sign-in must be in no file Claude could write: site/ and the run folder
           leaked = []
-          if key:
+          for key in keys:
               needle = key.encode()
               for top in ("site", seed):
                   for root, dirs, files in os.walk(top):
@@ -1693,37 +2191,40 @@ jobs:
           echo "The direct Claude run ($label) finished."
           SH
 
-      # Only with the API key: the same prompt, working folder, tools and turn
-      # limit as the GitHub Action step below, run directly by Claude Code.
-      - name: Run Claude (API key, direct run)
+      # The tripwire: one fingerprint (sha256) of every script and package a later
+      # step runs, kept as a step output in the runner's memory, not in a file
+      # Claude could reach. Each later step that runs one of them checks it first
+      # (the same two lines each time) and stops on any difference.
+      - name: Fingerprint the scripts before Claude starts
+        id: pin
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          echo "sum=$(scripts_sum)" >> "$GITHUB_OUTPUT"
+
+      # The same fenced direct run for both sign-ins (run.sh): the API key when the
+      # caller passes it, otherwise the plan token; never both, never the other one
+      # after a failure.
+      - name: Run Claude
         id: claude_direct
-        if: steps.setup.outputs.signin == 'api_key'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SIGNIN: ${{ steps.setup.outputs.signin }}
+          ANTHROPIC_API_KEY: ${{ steps.setup.outputs.signin == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.setup.outputs.signin == 'plan_token' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           CLAUDE_MODEL: ${{ inputs.model }}
           MAX_TURNS: ${{ inputs.max_turns }}
-        run: bash "$RUNNER_TEMP/claude-direct/run.sh" main "$RUNNER_TEMP/seed/prompt.md" "$MAX_TURNS"
-
-      # Only with the plan token: the GitHub Action, exactly as before.
-      - name: Run Claude
-        id: claude
-        if: steps.setup.outputs.signin == 'plan_token'
-        uses: anthropics/claude-code-action@v1
-        with:
-          # Exactly one of these two is non-empty: the API key when it is set,
-          # otherwise the plan token
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.ANTHROPIC_API_KEY == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          prompt: Read ${{ runner.temp }}/seed/prompt.md and follow the instructions in it.
-          claude_args: >-
-            --max-turns ${{ inputs.max_turns }}
-            --add-dir ${{ runner.temp }}/seed
-            --allowedTools Read,Edit,Write,Glob,Grep
-            --disallowedTools Bash,WebFetch,WebSearch
-            ${{ inputs.model != '' && format('--model {0}', inputs.model) || '' }}
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/claude-direct/run.sh" main "$RUNNER_TEMP/seed/prompt.md" "$MAX_TURNS"
 
       - name: Keep changes inside site/
-        run: bash "$RUNNER_TEMP/seed-images/checks.sh" keep_inside
+        env:
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-images/checks.sh" keep_inside
 
       # No AI in this step either. It reads crops.json as data only, checks every
       # entry strictly and cuts each box from the original photo (kept outside
@@ -1731,13 +2232,25 @@ jobs:
       # separate cut under an entry's own save_as name.
       - name: Cut the crops Claude asked for
         timeout-minutes: 8
-        run: bash "$RUNNER_TEMP/seed-images/checks.sh" crop
+        env:
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-images/checks.sh" crop
 
       # No AI. Claude can't delete files, so the copies from this run that no
       # page names are removed here. Files this run didn't make are never touched.
+      # If the clean-up can't finish, every file sent as it was that no page names
+      # is taken out; if even that fails, nothing is saved.
       - name: Remove picture copies no page uses
         timeout-minutes: 3
-        run: bash "$RUNNER_TEMP/seed-images/checks.sh" cleanup
+        env:
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-images/checks.sh" cleanup
 
       # No AI. A check before the commit: a picture this run added or changed
       # that is over 1,000,000 bytes or still holds an EXIF block is taken out of
@@ -1745,12 +2258,17 @@ jobs:
       # below, these four checks run again after each look ("Check the look").
       - name: Last check of the pictures
         timeout-minutes: 3
-        run: bash "$RUNNER_TEMP/seed-images/checks.sh" guard
+        env:
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-images/checks.sh" guard
 
       # No AI in this step. It decides whether Claude looks at its result
       # (look_mode: auto looks only when pictures, styles or layout changed),
-      # installs playwright-core and sharp (pinned in look.js, under RUNNER_TEMP,
-      # no browser download), serves site/ on 127.0.0.1 and takes pictures of
+      # installs playwright-core and sharp (from the lockfile above, under
+      # RUNNER_TEMP, no browser download), serves site/ on 127.0.0.1 and takes pictures of
       # the changed pages at four screen sizes with the machine's own Chrome,
       # which can reach nothing but that server and the two Google Fonts hosts.
       # The pictures go to RUNNER_TEMP, never into site/. Whatever goes wrong
@@ -1762,14 +2280,17 @@ jobs:
         continue-on-error: true
         env:
           LOOK_MODE: ${{ inputs.look_mode }}
+          SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           look="$RUNNER_TEMP/seed-look"
           mkdir -p "$look"
           cat > "$look/look.js" <<'LOOKJS'
           'use strict';
           // Pictures of the changed pages of a static site, for the look pass of a SEED
           // edit run and for the look-test workflow. No AI runs here.
-          //   pins    prints the exact packages this script needs (for npm install)
+          //   pins    prints the exact packages this script needs (the lockfile has the same)
           //   decide  whether to look (look_mode auto, always or never) and at which pages
           //   shoot   serves site/ on 127.0.0.1, takes the pictures with the machine's own
           //           Chrome and writes manifest.json next to them
@@ -2411,9 +2932,8 @@ jobs:
                 local screens_only=no
                 [ "$round" = 2 ] && screens_only=yes
                 if [ ! -d "$look/node_modules/playwright-core" ] || [ ! -d "$look/node_modules/sharp" ]; then
-                  printf '{"private": true}\n' > "$look/package.json"
-                  # shellcheck disable=SC2046
-                  if ! (cd "$look" && timeout 60 npm install --ignore-scripts --no-audit --no-fund --no-save --loglevel=error $(node "$look/look.js" pins)); then
+                  cp "$RUNNER_TEMP/seed-lock/package.json" "$RUNNER_TEMP/seed-lock/package-lock.json" "$look/"
+                  if ! (cd "$look" && timeout 90 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error); then
                     echo "::warning::Couldn't install the picture tools"
                     ok=false
                   fi
@@ -2514,7 +3034,7 @@ jobs:
             # The same checks as after the first pass, so they run after the last one
             bash "$tools/checks.sh" keep_inside || exit 1
             LOOK_ROUND="$round" bash "$tools/checks.sh" crop
-            bash "$tools/checks.sh" cleanup
+            bash "$tools/checks.sh" cleanup || exit 1
             bash "$tools/checks.sh" guard || exit 1
           }
 
@@ -2542,40 +3062,32 @@ jobs:
             *) echo "::error::look.sh needs shoot, after or finish"; exit 1 ;;
           esac
           SH
-          bash "$look/look.sh" shoot 1
+          rc=0
+          bash "$look/look.sh" shoot 1 || rc=$?
+          # The fingerprint again, now with the look's own scripts and packages, for
+          # the steps after the look (no Claude has run since the check above)
+          echo "sum=$(scripts_sum)" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
-      # A second, separate Claude pass with the same sign-in and tools: it opens
-      # the pictures, judges its own change at each size and corrects it.
-      # With the API key it runs directly (first step), with the plan token
-      # through the GitHub Action (second step); never both.
-      - name: Look at the pictures and correct the change (API key, direct run)
+      # A second, separate Claude pass with the same sign-in, fence and tools
+      # (run.sh): it opens the pictures, judges its own change at each size and
+      # corrects it.
+      - name: Look at the pictures and correct the change
         id: look_direct1
-        if: steps.look1.outputs.look == 'yes' && steps.setup.outputs.signin == 'api_key'
+        if: steps.look1.outputs.look == 'yes'
         timeout-minutes: 8
         continue-on-error: true
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SIGNIN: ${{ steps.setup.outputs.signin }}
+          ANTHROPIC_API_KEY: ${{ steps.setup.outputs.signin == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.setup.outputs.signin == 'plan_token' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           CLAUDE_MODEL: ${{ inputs.model }}
           MAX_TURNS: ${{ inputs.look_max_turns }}
-        run: bash "$RUNNER_TEMP/claude-direct/run.sh" look-1 "$RUNNER_TEMP/seed/look-1/prompt.md" "$MAX_TURNS"
-
-      - name: Look at the pictures and correct the change
-        id: look_claude1
-        if: steps.look1.outputs.look == 'yes' && steps.setup.outputs.signin == 'plan_token'
-        timeout-minutes: 8
-        continue-on-error: true
-        uses: anthropics/claude-code-action@v1
-        with:
-          # The same sign-in as the first pass
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.ANTHROPIC_API_KEY == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          prompt: Read ${{ runner.temp }}/seed/look-1/prompt.md and follow the instructions in it.
-          claude_args: >-
-            --max-turns ${{ inputs.look_max_turns }}
-            --add-dir ${{ runner.temp }}/seed
-            --allowedTools Read,Edit,Write,Glob,Grep
-            --disallowedTools Bash,WebFetch,WebSearch
-            ${{ inputs.model != '' && format('--model {0}', inputs.model) || '' }}
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/claude-direct/run.sh" look-1 "$RUNNER_TEMP/seed/look-1/prompt.md" "$MAX_TURNS"
 
       # No AI. Undoes a look that didn't finish, then runs the four checks above
       # again, since they must follow the last Claude pass.
@@ -2584,9 +3096,12 @@ jobs:
         if: steps.look1.outputs.look == 'yes'
         timeout-minutes: 10
         env:
-          # The outcome of whichever look step ran (direct run or GitHub Action)
-          LOOK_OUTCOME: ${{ steps.setup.outputs.signin == 'api_key' && steps.look_direct1.outcome || steps.look_claude1.outcome }}
-        run: bash "$RUNNER_TEMP/seed-look/look.sh" after 1
+          LOOK_OUTCOME: ${{ steps.look_direct1.outcome }}
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-look/look.sh" after 1
 
       # Only when the look changed something: pictures once more and a last look
       # to confirm or make one last correction. Never a third.
@@ -2595,50 +3110,51 @@ jobs:
         if: steps.look_after1.outputs.changed == 'yes'
         timeout-minutes: 4
         continue-on-error: true
-        run: bash "$RUNNER_TEMP/seed-look/look.sh" shoot 2
+        env:
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-look/look.sh" shoot 2
 
-      - name: Look again and confirm (API key, direct run)
+      - name: Look again and confirm
         id: look_direct2
-        if: steps.look2.outputs.look == 'yes' && steps.setup.outputs.signin == 'api_key'
+        if: steps.look2.outputs.look == 'yes'
         timeout-minutes: 8
         continue-on-error: true
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SIGNIN: ${{ steps.setup.outputs.signin }}
+          ANTHROPIC_API_KEY: ${{ steps.setup.outputs.signin == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.setup.outputs.signin == 'plan_token' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           CLAUDE_MODEL: ${{ inputs.model }}
           MAX_TURNS: ${{ inputs.look_max_turns }}
-        run: bash "$RUNNER_TEMP/claude-direct/run.sh" look-2 "$RUNNER_TEMP/seed/look-2/prompt.md" "$MAX_TURNS"
-
-      - name: Look again and confirm
-        id: look_claude2
-        if: steps.look2.outputs.look == 'yes' && steps.setup.outputs.signin == 'plan_token'
-        timeout-minutes: 8
-        continue-on-error: true
-        uses: anthropics/claude-code-action@v1
-        with:
-          # The same sign-in as the first pass
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.ANTHROPIC_API_KEY == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          prompt: Read ${{ runner.temp }}/seed/look-2/prompt.md and follow the instructions in it.
-          claude_args: >-
-            --max-turns ${{ inputs.look_max_turns }}
-            --add-dir ${{ runner.temp }}/seed
-            --allowedTools Read,Edit,Write,Glob,Grep
-            --disallowedTools Bash,WebFetch,WebSearch
-            ${{ inputs.model != '' && format('--model {0}', inputs.model) || '' }}
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/claude-direct/run.sh" look-2 "$RUNNER_TEMP/seed/look-2/prompt.md" "$MAX_TURNS"
 
       - name: Check the second look
         id: look_after2
         if: steps.look2.outputs.look == 'yes'
         timeout-minutes: 10
         env:
-          LOOK_OUTCOME: ${{ steps.setup.outputs.signin == 'api_key' && steps.look_direct2.outcome || steps.look_claude2.outcome }}
-        run: bash "$RUNNER_TEMP/seed-look/look.sh" after 2
+          LOOK_OUTCOME: ${{ steps.look_direct2.outcome }}
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
+        run: |
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
+          bash "$RUNNER_TEMP/seed-look/look.sh" after 2
 
       # The summary for the owner: the first pass's summary, then "What I
       # checked" from the last look that finished
       - name: Add what the look checked to the summary
+        env:
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum || steps.pin.outputs.sum }}
         run: |
           if [ -s "$RUNNER_TEMP/seed-look/look.sh" ]; then
+            scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+            [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
             bash "$RUNNER_TEMP/seed-look/look.sh" finish
           fi
 
@@ -2648,9 +3164,13 @@ jobs:
           # Only this step gets the job's token, for the push. It goes to git in
           # environment variables (never a file or the command line) and is masked.
           PUSH_TOKEN: ${{ github.token }}
+          SCRIPTS_SUM: ${{ steps.look1.outputs.sum || steps.pin.outputs.sum }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/seed"
+          # The tripwire, before anything here runs a script while holding the token
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude -path 'claude-direct/home-*' -prune -o \( -type l -o -type f \( -name '*.sh' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.py' -o -name '*.node' -o -name '*.so*' -o -name 'package*.json' -o -name claude \) \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           # Git's settings as they were before Claude ran, no hooks or fsmonitor,
           # and HEAD where it was then, so nothing under .git that Claude could have
           # written can run a program, see the token or change what is pushed
@@ -2711,6 +3231,10 @@ jobs:
           print("::notice title=Claude's summary::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           PY
 
+      # Always signed, or not sent: with no SEED_WEBHOOK_SECRET in the run nothing
+      # is posted (SEED reads the result from GitHub by itself). The signed text
+      # and the body follow SEED's receiver exactly (README, "What SEED sends and
+      # gets back"); unit tests check them against a fixed vector.
       - name: Report back to SEED
         if: always()
         env:
@@ -2722,59 +3246,132 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           WEBHOOK_SECRET: ${{ secrets.SEED_WEBHOOK_SECRET }}
         run: |
-          python3 - <<'PY'
-          import hashlib, hmac, json, os, urllib.request
-          # Read the address from the event file, not env, so the public log never shows it
-          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
-              callback_url = str((json.load(f).get("inputs") or {}).get("callback_url") or "").strip()
-          if not callback_url:
-              print("No SEED address for this run, so nothing to report.")
-              raise SystemExit(0)
-          work = os.path.join(os.environ["RUNNER_TEMP"], "seed")
-          try:
-              summary = open(os.path.join(work, "summary.md"), encoding="utf-8").read().strip()
-          except OSError:
-              summary = ""
-          status = os.environ.get("STATUS") or "failed"
-          if os.environ.get("JOB_STATUS") == "cancelled":
-              status = "cancelled"
-          elif os.environ.get("JOB_STATUS") != "success":
-              status = "failed"
-          if status == "failed" and not summary:
-              summary = "The run failed before Claude finished. The run log has the details."
-          if status == "cancelled" and not summary:
-              summary = "The run was stopped before Claude finished."
-          # Every problem with the owner's files, one sentence each, unless already said
-          try:
-              with open(os.path.join(os.environ["RUNNER_TEMP"], "seed-images", "notes.md"), encoding="utf-8") as f:
-                  notes = [line.strip() for line in f if line.strip()]
-          except OSError:
-              notes = []
-          missing = [n for n in dict.fromkeys(notes) if n not in summary]
-          if missing:
-              summary = (summary + "\n\n" + "\n".join(missing)).strip()
-          body = {
-              "request_id": os.environ.get("REQUEST_ID", ""),
-              "repository": os.environ.get("REPOSITORY", ""),
-              "status": status,
-              "summary": summary,
-              "commit": os.environ.get("COMMIT", ""),
-              "run_id": os.environ.get("RUN_ID", ""),
-              "run_url": os.environ.get("RUN_URL", ""),
-              "branch": "preview",
-          }
-          data = json.dumps(body).encode("utf-8")
-          headers = {"Content-Type": "application/json"}
-          secret = os.environ.get("WEBHOOK_SECRET", "")
-          if secret:
-              # Signed over these fields joined by new lines (not the raw body), so SEED
-              # can check it from the parsed JSON
-              signed = "\n".join(body[k] for k in ("request_id", "repository", "status", "commit", "run_url", "summary"))
-              headers["X-SEED-Signature"] = "sha256=" + hmac.new(secret.encode("utf-8"), signed.encode("utf-8"), hashlib.sha256).hexdigest()
-          request = urllib.request.Request(callback_url, data=data, headers=headers, method="POST")
-          try:
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  print("SEED answered", response.status)
-          except Exception as error:
-              print("::warning::Couldn't reach SEED:", error)
-          PY
+          python3 - <<'REPORTPY'
+          # Sends the result to SEED, signed. No AI runs here. Unit tests:
+          # .github/scripts/test_edit_scripts.py (they take this script from between the
+          # REPORTPY lines of claude-edit.yml).
+          import hashlib
+          import hmac
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          SUMMARY_MOST = 20000
+          # The fields SEED signs, in this order, after the version line
+          SIGNED_FIELDS = ("request_id", "repository", "status", "commit", "run_url", "run_id", "branch", "sent_at", "summary")
+          SIGNATURE_VERSION = "seed-run-result-2"
+
+
+          def one_line(value):
+              """Every signed field except the summary is one line"""
+              return " ".join(str(value or "").split())
+
+
+          def cap_summary(text, most=SUMMARY_MOST):
+              """At most `most` characters, counted both as Python and as JavaScript counts them"""
+              text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+              if len(text.encode("utf-16-le")) // 2 <= most:
+                  return text
+              cut = text[:most - 1]
+              while True:
+                  over = len((cut + "…").encode("utf-16-le")) // 2 - most
+                  if over <= 0:
+                      return cut + "…"
+                  cut = cut[:-((over + 1) // 2)]
+
+
+          def signed_text(body):
+              return "\n".join([SIGNATURE_VERSION] + [str(body[k]) for k in SIGNED_FIELDS])
+
+
+          def signature(secret, body):
+              return "sha256=" + hmac.new(secret.encode("utf-8"), signed_text(body).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+          def build_body(request_id, repository, status, summary, commit, run_id, run_url, sent_at):
+              return {
+                  "request_id": one_line(request_id),
+                  "repository": one_line(repository),
+                  "status": one_line(status),
+                  "summary": cap_summary(summary),
+                  "commit": one_line(commit),
+                  "run_id": one_line(run_id),
+                  "run_url": one_line(run_url),
+                  "branch": "preview",
+                  "sent_at": str(int(sent_at)),
+              }
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          def main():
+              # Read the address from the event file, not env, so the log never shows it
+              try:
+                  with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                      callback_url = str((json.load(f).get("inputs") or {}).get("callback_url") or "").strip()
+              except Exception:
+                  callback_url = ""
+              if not callback_url:
+                  print("No SEED address for this run, so nothing to report.")
+                  return
+              secret = os.environ.get("WEBHOOK_SECRET", "")
+              if not secret:
+                  print("::error::The result was not sent: this site's caller does not pass SEED_WEBHOOK_SECRET. SEED still reads the result from GitHub.")
+                  return
+              if not callback_url.startswith("https://"):
+                  print("::error::The result was not sent: SEED's address for this run isn't an https address.")
+                  return
+              temp = os.environ["RUNNER_TEMP"]
+              try:
+                  summary = open(os.path.join(temp, "seed", "summary.md"), encoding="utf-8").read().strip()
+              except OSError:
+                  summary = ""
+              status = os.environ.get("STATUS") or "failed"
+              if os.environ.get("JOB_STATUS") == "cancelled":
+                  status = "cancelled"
+              elif os.environ.get("JOB_STATUS") != "success":
+                  status = "failed"
+              if status == "failed" and not summary:
+                  summary = "The run failed before Claude finished. The run log has the details."
+              if status == "cancelled" and not summary:
+                  summary = "The run was stopped before Claude finished."
+              # Every problem with the owner's files, one sentence each, unless already said
+              try:
+                  with open(os.path.join(temp, "seed-images", "notes.md"), encoding="utf-8") as f:
+                      notes = [line.strip() for line in f if line.strip()]
+              except OSError:
+                  notes = []
+              missing = [n for n in dict.fromkeys(notes) if n not in summary]
+              if missing:
+                  summary = (summary + "\n\n" + "\n".join(missing)).strip()
+              # sent_at is taken right before the post: SEED refuses one that is old
+              body = build_body(os.environ.get("REQUEST_ID", ""), os.environ.get("REPOSITORY", ""), status, summary,
+                                os.environ.get("COMMIT", ""), os.environ.get("RUN_ID", ""), os.environ.get("RUN_URL", ""),
+                                time.time())
+              headers = {"Content-Type": "application/json", "x-seed-signature": signature(secret, body)}
+              request = urllib.request.Request(callback_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+              opener = urllib.request.build_opener(NoRedirect)
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      try:
+                          answer = json.loads(response.read(65536).decode("utf-8"))
+                      except Exception:
+                          answer = None
+                      if isinstance(answer, dict) and answer.get("ok") is False:
+                          print("::warning::SEED refused the result (HTTP %d). SEED still reads the result from GitHub." % response.status)
+                      else:
+                          print("SEED answered", response.status)
+              except urllib.error.HTTPError as error:
+                  print("::warning::SEED answered HTTP %d, so the result may arrive late (SEED reads it from GitHub)." % error.code)
+              except Exception as error:
+                  print("::warning::Couldn't reach SEED (it reads finished runs by itself, so the result is only late):", type(error).__name__)
+
+
+          if __name__ == "__main__":
+              main()
+          REPORTPY

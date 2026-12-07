@@ -1,0 +1,215 @@
+// Tests for the SEED-05 safety fixes in claude-edit.yml and the pins check:
+// node --test .github/scripts/
+// (The Python parts, the SVG check and the signed report, are tested by
+// test_edit_scripts.py.)
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { checkText } from './pins-check.mjs';
+
+const WF = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'workflows');
+const edit = fs.readFileSync(path.join(WF, 'claude-edit.yml'), 'utf8');
+const lines = edit.split('\n');
+
+// A heredoc body exactly as bash writes it: between the line holding startLine
+// and the line endLine, less the end line's indent
+function block(text, startLine, endLine) {
+  const l = text.split('\n');
+  const start = l.findIndex((x) => x.trim() === startLine);
+  assert.ok(start >= 0, 'no line ' + startLine);
+  let end = start + 1;
+  while (l[end].trim() !== endLine) end++;
+  const indent = l[end].length - l[end].trimStart().length;
+  return l.slice(start + 1, end).map((x) => (x.trim() ? x.slice(indent) : '')).join('\n') + '\n';
+}
+
+// The steps of the edit job: name, and the text of the step
+function steps() {
+  const out = [];
+  let cur = null;
+  for (const line of lines) {
+    const m = /^      - name: (.*)$/.exec(line);
+    if (m) {
+      cur = { name: m[1], text: '' };
+      out.push(cur);
+    }
+    if (cur) cur.text += line + '\n';
+  }
+  return out;
+}
+
+test('pins check: a moving tag, a missing comment and npm install fail; a full commit with its version passes', () => {
+  assert.equal(checkText('      - uses: actions/checkout@v6\n').length, 1);
+  assert.equal(checkText('        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803\n').length, 1);
+  assert.equal(checkText('        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6\n').length, 0);
+  assert.equal(checkText('        uses: ./.github/actions/local\n').length, 0);
+  assert.equal(checkText('        uses: anthropics/claude-code-action@v1\n').length, 1);
+  assert.equal(checkText('          npm install --no-save sharp@0.35.5\n').length, 1);
+  assert.equal(checkText('          npx playwright install\n').length, 1);
+  assert.equal(checkText('          npm ci --ignore-scripts\n').length, 0);
+});
+
+test('pins check: every workflow in this repository passes', () => {
+  for (const f of fs.readdirSync(WF).filter((x) => x.endsWith('.yml'))) {
+    assert.deepEqual(checkText(fs.readFileSync(path.join(WF, f), 'utf8'), f), [], f);
+  }
+});
+
+test('fix 1: no Claude GitHub Action, no OIDC token, one run path for both sign-ins', () => {
+  assert.ok(!edit.includes('claude-code-action'));
+  assert.ok(!/id-token/.test(edit));
+  const claudeSteps = steps().filter((s) => s.text.includes('claude-direct/run.sh" '));
+  assert.deepEqual(claudeSteps.map((s) => s.name), ['Run Claude', 'Look at the pictures and correct the change', 'Look again and confirm']);
+  for (const s of claudeSteps) {
+    assert.ok(!/\n        if: .*signin/.test(s.text), s.name + ' must run for both sign-ins');
+    assert.match(s.text, /ANTHROPIC_API_KEY: \$\{\{ steps\.setup\.outputs\.signin == 'api_key' && secrets\.ANTHROPIC_API_KEY \|\| '' \}\}/);
+    assert.match(s.text, /CLAUDE_CODE_OAUTH_TOKEN: \$\{\{ steps\.setup\.outputs\.signin == 'plan_token' && secrets\.CLAUDE_CODE_OAUTH_TOKEN \|\| '' \}\}/);
+  }
+  const install = steps().find((s) => s.name === 'Install Claude Code for the direct run');
+  assert.ok(!/\n        if:/.test(install.text), 'Claude Code is installed for both sign-ins');
+});
+
+test('fix 1: the fence lets Claude write only site/, the summary, the crop list and the look notes', () => {
+  const runSh = block(edit, 'cat > "$dir/run.sh" <<\'SH\'', 'SH');
+  const allowed = runSh.slice(runSh.indexOf('--allowedTools'), runSh.indexOf('--disallowedTools'));
+  const writes = [...allowed.matchAll(/"(Edit|Write)\(([^)]*)\)"/g)].map((m) => m[2]);
+  assert.deepEqual([...new Set(writes)].sort(), [
+    './site/**', '/$seed/crops.json', '/$seed/look-1/checked.md', '/$seed/look-2/checked.md', '/$seed/summary.md',
+  ].sort());
+  const denied = runSh.slice(runSh.indexOf('--disallowedTools'), runSh.indexOf('--strict-mcp-config'));
+  for (const rule of ['Read(./.git/**)', 'Read(/$seed/originals/**)', 'Read(//proc/**)', 'Grep(./.git/**)', 'Glob(/$seed/originals/**)']) {
+    assert.ok(denied.includes('"' + rule + '"'), 'denied: ' + rule);
+  }
+  assert.match(runSh, /--permission-mode dontAsk/);
+  assert.match(runSh, /case "\$\{SIGNIN:-\}" in/);
+  // Claude's own words stay out of the log
+  assert.ok(!runSh.includes('print("Claude: "'));
+});
+
+test('fix 1 tripwire: every step after Claude that runs a script checks the fingerprint first, with the same two lines', () => {
+  const all = steps();
+  const pinAt = all.findIndex((s) => s.name === 'Fingerprint the scripts before Claude starts');
+  assert.ok(pinAt > 0);
+  const def = all[pinAt].text.split('\n').find((l) => l.trim().startsWith('scripts_sum() {')).trim();
+  for (const s of all.slice(pinAt + 1)) {
+    const runsScript = /RUNNER_TEMP\/(seed-images|seed-look|claude-direct|git-before-claude)\/[\w.-]+\.(sh|js)|"\$look\/look\.sh"|safe-git\.sh/.test(s.text);
+    if (!runsScript) continue;
+    const body = s.text.split('\n').map((l) => l.trim());
+    assert.ok(body.includes(def), s.name + ' defines scripts_sum exactly as the pin step does');
+    assert.ok(body.some((l) => l.startsWith('[ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || {')), s.name + ' checks the fingerprint');
+    assert.match(s.text, /SCRIPTS_SUM: \$\{\{ steps\.(pin|look1)\.outputs\.sum/, s.name + ' gets the fingerprint');
+    const check = body.findIndex((l) => l.startsWith('[ "$(scripts_sum)"'));
+    const firstUse = body.findIndex((l) => /^(bash |\. ")/.test(l) || l.startsWith('bash "$look'));
+    assert.ok(check < firstUse || firstUse < 0, s.name + ' checks before it runs a script');
+  }
+});
+
+test('fix 1 tripwire: a changed or added script changes the fingerprint and stops the step', { skip: process.platform === 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripwire-'));
+  fs.mkdirSync(path.join(dir, 'seed-images'));
+  fs.mkdirSync(path.join(dir, 'git-before-claude'));
+  fs.writeFileSync(path.join(dir, 'seed-images', 'checks.sh'), 'echo checks\n');
+  fs.writeFileSync(path.join(dir, 'git-before-claude', 'safe-git.sh'), 'echo git\n');
+  fs.writeFileSync(path.join(dir, 'seed-images', 'notes.md'), '');
+  const pin = steps().find((s) => s.name === 'Fingerprint the scripts before Claude starts').text;
+  const def = pin.split('\n').find((l) => l.trim().startsWith('scripts_sum() {')).trim();
+  const check = steps().find((s) => s.name === 'Keep changes inside site/').text.split('\n').map((l) => l.trim()).find((l) => l.startsWith('[ "$(scripts_sum)"'));
+  const sum = () => spawnSync('bash', ['-c', def + '\nscripts_sum'], { env: { ...process.env, RUNNER_TEMP: dir }, encoding: 'utf8' }).stdout.trim();
+  const verify = (expected) => spawnSync('bash', ['-e', '-c', def + '\n' + check + '\necho passed'], { env: { ...process.env, RUNNER_TEMP: dir, SCRIPTS_SUM: expected }, encoding: 'utf8' });
+  const before = sum();
+  assert.match(before, /^[0-9a-f]{64}$/);
+  assert.equal(verify(before).status, 0);
+  fs.appendFileSync(path.join(dir, 'seed-images', 'notes.md'), 'a note\n');
+  assert.equal(verify(before).status, 0, 'data files may change');
+  fs.writeFileSync(path.join(dir, 'seed-images', 'checks.sh'), 'echo changed\n');
+  const r = verify(before);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /tripwire/);
+  assert.match(fs.readFileSync(path.join(dir, 'seed-images', 'notes.md'), 'utf8'), /nothing was saved this time/);
+  fs.writeFileSync(path.join(dir, 'seed-images', 'checks.sh'), 'echo checks\n');
+  assert.equal(verify(before).status, 0);
+  fs.writeFileSync(path.join(dir, 'git-before-claude', 'extra.sh'), 'echo new\n');
+  assert.equal(verify(before).status, 1, 'an added script stops it too');
+  assert.equal(verify('').status, 1, 'no fingerprint stops it');
+});
+
+test('fix 3: a model name that is not a plain model name stops the run in "Check the setup"', { skip: process.platform === 'win32' }, () => {
+  const setup = steps().find((s) => s.name === 'Check the setup').text;
+  const re = /model_re='([^']+)'/.exec(setup)[1];
+  const ok = (m) => spawnSync('bash', ['-c', `model_re='${re}'; [[ "$M" =~ $model_re ]]`], { env: { ...process.env, M: m } }).status === 0;
+  for (const m of ['claude-opus-4-1', 'claude-sonnet-4-5-20250929', 'opus', 'claude-opus-4-6[1m]', 'us.anthropic.claude-x:0']) assert.ok(ok(m), m);
+  for (const m of ['x --allowedTools Bash', 'opus;id', '$(id)', '-p', 'a\nb', '']) assert.ok(!ok(m), JSON.stringify(m));
+  assert.match(setup, /if \[ -n "\$CLAUDE_MODEL" \] && ! \[\[ "\$CLAUDE_MODEL" =~ \$model_re \]\]; then/);
+});
+
+test('fix 4: the request, history and file links are never in env, except in the fallback for a run without its own inputs', () => {
+  for (const s of steps()) {
+    if (s.name === 'Use the request the caller passed') {
+      assert.match(s.text, /if: github\.event\.inputs\.request == ''/);
+      continue;
+    }
+    for (const name of ['request', 'history', 'screenshots', 'attachments']) {
+      assert.ok(!new RegExp(`\\$\\{\\{\\s*inputs\\.${name}\\s*\\}\\}`).test(s.text), `${s.name} puts inputs.${name} in the log`);
+    }
+  }
+  assert.match(edit, /      request:\n        description: Leave out[^\n]*\n        type: string\n        required: false/);
+  // No listing of file names
+  assert.ok(!/ls -la/.test(edit));
+});
+
+test('fix 7: the lockfile is valid, has a checksum for every package and matches look.js', () => {
+  const lock = JSON.parse(block(edit, 'cat > "$lock/package-lock.json" <<\'SEEDLOCK\'', 'SEEDLOCK'));
+  assert.equal(lock.lockfileVersion, 3);
+  const pkgs = Object.entries(lock.packages).filter(([k]) => k);
+  assert.ok(pkgs.length > 5);
+  for (const [k, v] of pkgs) {
+    assert.match(v.integrity, /^sha512-/, k);
+    assert.match(v.resolved, /^https:\/\/registry\.npmjs\.org\//, k);
+  }
+  const lookJs = block(edit, 'cat > "$look/look.js" <<\'LOOKJS\'', 'LOOKJS');
+  const pins = JSON.parse(/const PINS = (\[[^\]]*\]);/.exec(lookJs)[1].replace(/'/g, '"'));
+  for (const pin of pins) {
+    const [name, version] = pin.split(/@(?=[^@]+$)/);
+    assert.equal(lock.packages['node_modules/' + name].version, version, pin);
+    assert.equal(lock.packages[''].dependencies[name], version, pin);
+  }
+  assert.equal(lock.packages['node_modules/@img/sharp-linux-x64'].version, lock.packages['node_modules/sharp'].version);
+});
+
+test('fix 7: runners are fixed and release-check and look-test can still take look.js and the lockfile', () => {
+  for (const f of fs.readdirSync(WF).filter((x) => x.endsWith('.yml'))) {
+    const t = fs.readFileSync(path.join(WF, f), 'utf8');
+    assert.ok(!t.includes('ubuntu-latest'), f);
+  }
+  for (const f of ['release-check.yml', 'look-test.yml']) {
+    const t = fs.readFileSync(path.join(WF, f), 'utf8');
+    assert.ok(t.includes('block("cat > \\"$look/look.js\\" <<\'LOOKJS\'", "LOOKJS")'), f);
+    assert.ok(t.includes('block("cat > \\"$lock/package-lock.json\\" <<\'SEEDLOCK\'", "SEEDLOCK")'), f);
+    assert.match(t, /npm ci --ignore-scripts/, f);
+  }
+  assert.ok(edit.includes('cat > "$look/look.js" <<\'LOOKJS\''));
+  assert.ok(edit.includes('cat > "$lock/package-lock.json" <<\'SEEDLOCK\''));
+});
+
+test('fix 8 and rider 3a: the signed text matches SEED\'s receiver on a fixed vector', () => {
+  // SEED's receiver, written from its spec: these lines joined by "\n", HMAC-SHA256, lowercase hex
+  const body = {
+    request_id: 'REQ-TEST-1', repository: 'Contractor-SOS/seed-test-site', status: 'changed',
+    commit: '0123456789abcdef0123456789abcdef01234567',
+    run_url: 'https://github.com/Contractor-SOS/seed-test-site/actions/runs/1', run_id: '1', branch: 'preview',
+    sent_at: '1765000000', summary: 'TEST summary line one.\nLine two.',
+  };
+  const signed = ['seed-run-result-2', body.request_id, body.repository, body.status, body.commit, body.run_url, body.run_id, body.branch, body.sent_at, body.summary].join('\n');
+  const hex = crypto.createHmac('sha256', 'test-secret-not-real').update(signed, 'utf8').digest('hex');
+  // The same constant is asserted against the workflow's own Python in test_edit_scripts.py
+  assert.equal(hex, '90260c5aeee3e918ab5ef0528ecbc3e7d8a9abe4b665ebb2310cade12f0afde7');
+  const report = block(edit, "python3 - <<'REPORTPY'", 'REPORTPY');
+  assert.match(report, /SIGNED_FIELDS = \("request_id", "repository", "status", "commit", "run_url", "run_id", "branch", "sent_at", "summary"\)/);
+  assert.match(report, /SIGNATURE_VERSION = "seed-run-result-2"/);
+  assert.ok(!report.includes('X-SEED-Signature'));
+  assert.match(report, /"x-seed-signature": signature\(secret, body\)/);
+});

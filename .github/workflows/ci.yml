@@ -1,0 +1,51 @@
+# Checks every pull request to site-tools before it can land on main, which
+# every site follows: the node tests (release check, the edit workflow's safety
+# checks, the pins check), the Python tests (the download step, the SVG check,
+# the signed report to SEED), a workflow linter, and the pins check itself.
+# Read only: no secrets, no site repository, no Claude.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out site-tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (v6.1.0)
+        with:
+          persist-credentials: false
+
+      - name: Node tests
+        run: node --test .github/scripts/
+
+      - name: Python tests
+        run: python3 -m unittest discover -v -s .github/scripts -p 'test_*.py'
+
+      - name: Pins check (full commits and lockfiles only)
+        run: node .github/scripts/pins-check.mjs
+
+      # actionlint 1.7.12 (tag commit 914e7df21a07ef503a81201c76d2b11c789d3fca),
+      # the release file checked against its sha256 before it runs. It also runs
+      # the runner's shellcheck on every run: block.
+      - name: Workflow linter (actionlint)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/actionlint"
+          mkdir -p "$dir"
+          file="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$dir/$file" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$file"
+          echo "$ACTIONLINT_SHA256  $dir/$file" | sha256sum -c -
+          tar -xzf "$dir/$file" -C "$dir" actionlint
+          "$dir/actionlint" -version
+          "$dir/actionlint" -color
