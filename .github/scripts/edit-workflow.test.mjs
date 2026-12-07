@@ -1,5 +1,5 @@
 // Tests for the SEED-05 safety fixes in claude-edit.yml and the pins check:
-// node --test .github/scripts/
+// node --test .github/scripts/*.test.mjs
 // (The Python parts, the SVG check and the signed report, are tested by
 // test_edit_scripts.py.)
 import test from 'node:test';

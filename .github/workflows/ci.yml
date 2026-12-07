@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Node tests
-        run: node --test .github/scripts/
+        run: node --test .github/scripts/*.test.mjs
 
       - name: Python tests
         run: python3 -m unittest discover -v -s .github/scripts -p 'test_*.py'
