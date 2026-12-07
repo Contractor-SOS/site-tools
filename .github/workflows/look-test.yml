@@ -2,16 +2,19 @@
 # machine (the machine's own Chrome, playwright-core, the local server and the
 # fence around the browser) before a change to it reaches main. It takes the
 # pictures of one site's home page and keeps them as a run artifact for 3 days.
-# No Claude, no secrets, read-only.
+# No Claude, no secrets, read-only. Public site repositories only: this
+# repository is public, so its run artifacts can be downloaded by anyone, and
+# its own token can't read another private repository anyway.
 name: Look test (pictures only)
 
 on:
   workflow_dispatch:
     inputs:
       repository:
-        description: A site repository of ours, as owner/name
+        # No default: a site repository may be private, and this test must not
+        # point at one by itself. The caller names a public site each time.
+        description: A public site repository of ours, as owner/name
         required: true
-        default: Contractor-SOS/cce-website
       branch:
         description: The branch to take pictures of
         required: true
@@ -41,6 +44,19 @@ jobs:
           fi
           if ! printf '%s' "$BRANCH_INPUT" | grep -Eq '^[A-Za-z0-9_./-]+$' || printf '%s' "$BRANCH_INPUT" | grep -q '\.\.'; then
             echo "::error::The branch name has characters a branch can't have"
+            exit 1
+          fi
+
+      - name: Check that the site repository is public
+        env:
+          REPO_INPUT: ${{ inputs.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Any repository this token can't see answers like a private one: stop.
+          visibility=$(gh api "repos/$REPO_INPUT" --jq .visibility 2>/dev/null || echo unknown)
+          if [ "$visibility" != "public" ]; then
+            echo "::error::$REPO_INPUT is not a public repository (or can't be found). The look test only takes pictures of public site repositories, because its pictures can be downloaded by anyone from this public repository. Check a private site through its own edit workflow instead."
             exit 1
           fi
 
