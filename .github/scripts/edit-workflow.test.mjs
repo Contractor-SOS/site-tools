@@ -101,7 +101,7 @@ test('fix 1 tripwire: every step after Claude that runs a script checks the fing
     const body = s.text.split('\n').map((l) => l.trim());
     assert.ok(body.includes(def), s.name + ' defines scripts_sum exactly as the pin step does');
     assert.ok(body.some((l) => l.startsWith('[ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || {')), s.name + ' checks the fingerprint');
-    assert.match(s.text, /SCRIPTS_SUM: \$\{\{ steps\.(pin|look1)\.outputs\.sum/, s.name + ' gets the fingerprint');
+    assert.match(s.text, /SCRIPTS_SUM: \$\{\{ steps\.(pin|look1|look_after1|look2|look_after2)\.outputs\.sum/, s.name + ' gets the fingerprint');
     const check = body.findIndex((l) => l.startsWith('[ "$(scripts_sum)"'));
     const firstUse = body.findIndex((l) => /^(bash |\. ")/.test(l) || l.startsWith('bash "$look'));
     assert.ok(check < firstUse || firstUse < 0, s.name + ' checks before it runs a script');
@@ -135,6 +135,27 @@ test('fix 1 tripwire: a changed or added script changes the fingerprint and stop
   fs.writeFileSync(path.join(dir, 'git-before-claude', 'extra.sh'), 'echo new\n');
   assert.equal(verify(before).status, 1, 'an added script stops it too');
   assert.equal(verify('').status, 1, 'no fingerprint stops it');
+  fs.rmSync(path.join(dir, 'git-before-claude', 'extra.sh'));
+  // Not only scripts: every file a later step trusts (should-fix 2 of the PR 4 review)
+  const trusted = [['git-before-claude', 'config'], ['git-before-claude', 'head-commit'], ['git-before-claude', 'head-ref'], ['git-before-claude', 'top'],
+    ['seed-images', 'before.json'], ['seed-images', 'downloaded.txt'], ['seed-look', 'site-before-1.tar'], ['seed-lock', 'package-lock.json']];
+  for (const [d, n] of trusted) {
+    fs.mkdirSync(path.join(dir, d), { recursive: true });
+    fs.writeFileSync(path.join(dir, d, n), 'as before\n');
+  }
+  const base = sum();
+  assert.equal(verify(base).status, 0);
+  for (const [d, n] of trusted) {
+    fs.writeFileSync(path.join(dir, d, n), 'changed\n');
+    assert.equal(verify(base).status, 1, d + '/' + n + ' changed must stop it');
+    fs.writeFileSync(path.join(dir, d, n), 'as before\n');
+  }
+  // What the steps themselves rewrite, and Claude Code's own output, may change
+  fs.mkdirSync(path.join(dir, 'claude-direct', 'home-main'), { recursive: true });
+  for (const p of [['seed-images', 'map.json'], ['claude-direct', 'main.jsonl'], ['claude-direct', 'main.err'], ['claude-direct', 'main.reason'], ['claude-direct', 'home-main', 'x.json']]) {
+    fs.writeFileSync(path.join(dir, ...p), 'x\n');
+  }
+  assert.equal(verify(base).status, 0);
 });
 
 test('fix 3: a model name that is not a plain model name stops the run in "Check the setup"', { skip: process.platform === 'win32' }, () => {
@@ -244,4 +265,38 @@ test('fix 8: the release check never posts unsigned either', () => {
 
 test('fix 5: a look that runs the clean-up fails the job when the clean-up cannot finish', () => {
   assert.ok(edit.includes('            bash "$tools/checks.sh" cleanup || exit 1\n'));
+});
+
+test('fix 1: Claude may not write server code into site/ (should-fix 1 of the PR 4 review)', () => {
+  const runSh = block(edit, 'cat > "$dir/run.sh" <<\'SH\'', 'SH');
+  const denied = runSh.slice(runSh.indexOf('--disallowedTools'), runSh.indexOf('--strict-mcp-config'));
+  for (const tool of ['Edit', 'Write']) {
+    for (const p of ['./site/_worker.js', './site/_worker.js/**', './site/_routes.json', './site/functions/**']) {
+      assert.ok(denied.includes(`"${tool}(${p})"`), `${tool}(${p}) is denied`);
+    }
+  }
+});
+
+test('fix 1: a change to site/_worker.js, _routes.json or functions/ is undone and nothing is saved', { skip: process.platform === 'win32' }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'keep-inside-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'site-'));
+  const env = { ...process.env, RUNNER_TEMP: temp, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const sh = (cmd) => spawnSync('bash', ['-c', cmd], { cwd: repo, encoding: 'utf8', env });
+  for (const d of ['git-before-claude', 'seed-images', 'seed']) fs.mkdirSync(path.join(temp, d));
+  fs.writeFileSync(path.join(temp, 'git-before-claude', 'safe-git.sh'), block(edit, 'cat > "$kept/safe-git.sh" <<\'SH\'', 'SH'));
+  fs.writeFileSync(path.join(temp, 'seed-images', 'checks.sh'), block(edit, 'cat > "$tools/checks.sh" <<\'SH\'', 'SH'));
+  fs.writeFileSync(path.join(temp, 'seed-images', 'notes.md'), '');
+  sh('git init -q -b preview && mkdir site && echo home > site/index.html && echo "/a /b 301" > site/_redirects && git add -A && git commit -qm base');
+  sh(`cp .git/config "${temp}/git-before-claude/config" && pwd -P > "${temp}/git-before-claude/top"`);
+  const keep = () => sh(`bash "${temp}/seed-images/checks.sh" keep_inside`);
+  sh('echo changed > site/index.html');
+  assert.equal(keep().status, 0, 'a normal site change passes');
+  for (const bad of ['site/_worker.js', 'site/_worker.js/index.js', 'site/_routes.json', 'site/functions/api.js']) {
+    sh(`mkdir -p "$(dirname ${bad})" && echo "export default {}" > ${bad}`);
+    const r = keep();
+    assert.equal(r.status, 1, bad + ' stops the run');
+    assert.ok(!fs.existsSync(path.join(repo, bad)), bad + ' is removed');
+    assert.match(r.stdout, /server code, so nothing is committed/);
+  }
+  assert.match(fs.readFileSync(path.join(temp, 'seed-images', 'notes.md'), 'utf8'), /code that would run on the website's server/);
 });
