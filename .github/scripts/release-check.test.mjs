@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { runCheck, sitemapPaths, extractRefs, classify, normalizePath, summaryOf, LIMITS } from './release-check.mjs';
+import { runCheck, sitemapPaths, extractRefs, classify, normalizePath, summaryOf, LIMITS, ownScriptError, logSafe, isFilePath } from './release-check.mjs';
 
 function serve(routes) {
   return new Promise((resolve) => {
@@ -43,7 +43,7 @@ test('a healthy site passes; pages come from the sitemap whatever host it names'
 test('broken link, broken image, page down, embed down and a missing legal page are problems; another site is a warning', async () => {
   const server = await serve({
     '/': { body: '<a href="/missing">m</a><img src="/gone.png"><iframe src="/form-down"></iframe><a href="http://127.0.0.1:1/x">other</a>' },
-    '/form-down': { status: 503 },
+    '/form-down': { status: 500 },
   });
   try {
     const r = await runCheck(env(server, { PAGES: '/, /our-process', REQUIRED_PAGES: '/sms-terms' }));
@@ -107,4 +107,84 @@ test('helpers: sitemap paths, references, classify, normalize; list limits', () 
   assert.equal(classify({ url: 'https://o.com/' }, 'https://s.dev/', 'https://s.dev').same, false);
   assert.equal(LIMITS.pages, 60);
   assert.equal(LIMITS.links, 400);
+});
+
+test('review must-fix 3: bot blocking or a challenge on the home page is could_not_check, never problems', async () => {
+  for (const r of [{ status: 403 }, { status: 429 }, { status: 503 }]) {
+    const server = await serve({ '/': r });
+    try {
+      const out = await runCheck(env(server));
+      assert.equal(out.status, 'could_not_check', String(r.status));
+      assert.equal(out.problems_total, 0);
+    } finally {
+      server.close();
+    }
+  }
+  const server = http.createServer((req, res) => {
+    res.writeHead(403, { 'content-type': 'text/html', 'cf-mitigated': 'challenge' });
+    res.end('Just a moment');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    assert.equal((await runCheck(env(server))).status, 'could_not_check');
+  } finally {
+    server.close();
+  }
+});
+
+test('review must-fix 4: a sitemap index is followed, and a PDF in the sitemap is checked like a link', async () => {
+  const server = await serve({
+    '/sitemap.xml': { type: 'application/xml', body: '<sitemapindex><sitemap><loc>https://www.example.com/sitemap-pages.xml</loc></sitemap></sitemapindex>' },
+    '/sitemap-pages.xml': { type: 'application/xml', body: '<urlset><url><loc>https://www.example.com/</loc></url><url><loc>https://www.example.com/about</loc></url><url><loc>https://www.example.com/brochure.pdf</loc></url></urlset>' },
+    '/': { body: '<p>home</p>' },
+    '/about': { body: '<p>about</p>' },
+    '/brochure.pdf': { type: 'application/pdf', body: '%PDF' },
+  });
+  try {
+    const r = await runCheck(env(server));
+    assert.equal(r.status, 'passed', JSON.stringify(r.problems));
+    assert.equal(r.pages_checked, 2);
+  } finally {
+    server.close();
+  }
+  assert.equal(isFilePath('/brochure.pdf'), true);
+  assert.equal(isFilePath('/about'), false);
+  assert.equal(isFilePath('/about.html'), false);
+});
+
+test('review should-fixes 1, 4, 6: HEAD refused but GET fine passes; other sites embeds and same-site addresses that leave the site are warnings', async () => {
+  let other;
+  other = await serve({ '/down': { status: 500 } });
+  const otherBase = base(other);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/embed') {
+      res.writeHead(req.method === 'HEAD' ? 404 : 200, { 'content-type': 'text/html' });
+      return res.end('ok');
+    }
+    if (req.url === '/book') {
+      res.writeHead(302, { location: otherBase + '/down' });
+      return res.end();
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<iframe src="/embed"></iframe><iframe src="' + otherBase + '/down"></iframe><a href="/book">book</a>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const r = await runCheck(env(server, { PAGES: '/' }));
+    assert.equal(r.status, 'passed', JSON.stringify(r.problems));
+    assert.ok(r.warnings.find((w) => w.kind === 'external_embed'));
+    assert.ok(r.warnings.find((w) => w.kind === 'external_link' && w.target === '/book'));
+  } finally {
+    server.close();
+    other.close();
+  }
+});
+
+test('review must-fix 1 and should-fix 7: only the site own script errors count; text in the log carries no workflow command', () => {
+  const site = 'https://s.dev';
+  assert.equal(ownScriptError('x is not defined', 'ReferenceError\n    at https://s.dev/app.js:1:2', site), true);
+  assert.equal(ownScriptError('x is not defined', 'at https://maps.example.com/m.js:1:2', site), false);
+  assert.equal(ownScriptError('ResizeObserver loop completed with undelivered notifications.', '', site), false);
+  assert.equal(ownScriptError('boom', '', site), true);
+  assert.equal(logSafe('::error::x\nnext'), ': :error: :x next');
 });

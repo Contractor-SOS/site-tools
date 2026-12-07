@@ -47,7 +47,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Keep SEED's address out of the log
         run: |
@@ -73,11 +73,12 @@ jobs:
           STRICT: ${{ inputs.strict_links }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$CHECK_ID" | grep -Eq '^(REL|PRE)-[A-Za-z0-9_-]{1,100}$'; then
+          # [[ =~ ]] matches the whole value, so a second line can't slip past
+          if ! [[ "$CHECK_ID" =~ ^(REL|PRE)-[A-Za-z0-9_-]{1,100}$ ]]; then
             echo "::error::check_id must look like REL-… or PRE-… (letters, digits, - and _)"
             exit 1
           fi
-          if ! printf '%s' "$SITE_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$'; then
+          if ! [[ "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
             echo "::error::site_url must be an https address with no path"
             exit 1
           fi
@@ -157,6 +158,11 @@ jobs:
               }
           report["run_id"] = os.environ.get("RUN_ID", "")
           report["run_url"] = os.environ.get("RUN_URL", "")
+          # Kept as the run's artifact too, so SEED can read it if this post is lost
+          out = os.path.join(os.environ["RUNNER_TEMP"], "release-check")
+          os.makedirs(out, exist_ok=True)
+          with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
           if not callback_url:
               print("No SEED address for this run, so nothing to send. Status:", report["status"])
               raise SystemExit(0)
