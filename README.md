@@ -5,7 +5,7 @@ Shared GitHub Actions workflows for every website CSOS hosts. Each site repo car
 | Workflow | What it does | Called by |
 | --- | --- | --- |
 | `.github/workflows/claude-edit.yml` | Checks out the site's `preview` branch, has Claude Code make the requested change inside `site/`, commits it to `preview`, and reports the result to SEED | the site repo's `.github/workflows/claude-edit.yml` |
-| `.github/workflows/look-test.yml` | Pictures only: takes the look step's pictures of one site's home page (the same look.js as claude-edit.yml) and keeps them as a run artifact for 3 days. No Claude, no secrets | started by hand from the Actions tab; public site repos only (it checks the site out with this repo's own token, which can't read a private repo, and its pictures would be downloadable here) |
+| `.github/workflows/look-test.yml` | Pictures only: takes the look step's pictures of one site's home page (the same look.js as claude-edit.yml) and keeps them as a run artifact for 3 days. No Claude, no secrets | started by hand from the Actions tab, naming the site each time (no default); public site repos only: it stops with a plain message before checkout when the named repository isn't public (this repo's own token can't read a private repo, and its pictures would be downloadable here) |
 | `.github/workflows/archive-site.yml` | Takes full-page desktop and phone screenshots of an old website and copies listed files (logos, favicons), so nothing is lost before a move | the private `site-archive` repo |
 
 ## One-time setup for the organization
