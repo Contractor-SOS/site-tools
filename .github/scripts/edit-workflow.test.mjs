@@ -213,3 +213,35 @@ test('fix 8 and rider 3a: the signed text matches SEED\'s receiver on a fixed ve
   assert.ok(!report.includes('X-SEED-Signature'));
   assert.match(report, /"x-seed-signature": signature\(secret, body\)/);
 });
+
+test('leftover: when main and preview conflict, the run stops before Claude with a plain sentence', { skip: process.platform === 'win32' }, () => {
+  const start = lines.findIndex((l) => l.trim() === 'if git merge-base --is-ancestor origin/main HEAD; then');
+  let end = start + 1;
+  while (lines[end].trim() !== 'fi') end++;
+  const snippet = lines.slice(start, end + 1).map((l) => l.trim()).join('\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conflict-'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-temp-'));
+  const sh = (cmd) => spawnSync('bash', ['-c', cmd], { cwd: dir, encoding: 'utf8', env: { ...process.env, RUNNER_TEMP: temp, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  sh('git init -q -b preview && echo a > f && git add f && git commit -qm base && git branch base');
+  sh('echo preview > f && git commit -qam preview');
+  sh('git checkout -q -b main base && echo main > f && git commit -qam main && git update-ref refs/remotes/origin/main main && git checkout -q preview');
+  const r = sh(snippet);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /main and preview conflict/);
+  assert.match(fs.readFileSync(path.join(temp, 'seed', 'summary.md'), 'utf8'), /Approve or discard the preview in SEED first/);
+  assert.equal(sh('git status --porcelain').stdout.trim(), '', 'the half-done merge is undone');
+});
+
+test('fix 8: the release check never posts unsigned either', () => {
+  const rc = fs.readFileSync(path.join(WF, 'release-check.yml'), 'utf8');
+  const step = rc.slice(rc.indexOf('- name: Send the report to SEED'));
+  const refuse = step.indexOf('if not secret:');
+  const post = step.indexOf('urllib.request.Request(');
+  assert.ok(refuse > 0 && post > refuse, 'the missing-secret check comes before the post');
+  assert.match(step.slice(refuse, post), /raise SystemExit\(0\)/);
+  assert.ok(!/if secret:/.test(step), 'no path that posts without a signature');
+});
+
+test('fix 5: a look that runs the clean-up fails the job when the clean-up cannot finish', () => {
+  assert.ok(edit.includes('            bash "$tools/checks.sh" cleanup || exit 1\n'));
+});

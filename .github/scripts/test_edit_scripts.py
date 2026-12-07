@@ -324,5 +324,40 @@ class Report(unittest.TestCase):
         self.assertNotIn("TEST detail", log)
 
 
+
+class CleanupFallback(unittest.TestCase):
+    """checks.sh cleanup when images.js stops early: files sent as they are that
+    no page names are taken out, with the owner's sentence."""
+
+    def test_unnamed_as_sent_files_are_removed(self):
+        script = heredoc('if ! python3 - "$tools/downloaded.txt" "$tools/notes.md" <<\'PY\'', "PY")
+        repo = tempfile.mkdtemp()
+        up = os.path.join(repo, "site", "assets", "uploads", "REQ-TEST")
+        os.makedirs(up)
+        for name in ("used.pdf", "unused.svg", "unused.gif", "photo.jpg"):
+            with open(os.path.join(up, name), "wb") as f:
+                f.write(b"x")
+        with open(os.path.join(repo, "site", "index.html"), "w", encoding="utf-8") as f:
+            f.write('<a href="assets/uploads/REQ-TEST/used.pdf">TEST</a>')
+        listed = os.path.join(repo, "downloaded.txt")
+        notes = os.path.join(repo, "notes.md")
+        with open(listed, "w", encoding="utf-8") as f:
+            f.write("\n".join("site/assets/uploads/REQ-TEST/" + n for n in ("used.pdf", "unused.svg", "unused.gif", "photo.jpg")) + "\n")
+        open(notes, "w").close()
+        done = subprocess.run(["python3", "-", listed, notes], input=script, text=True, cwd=repo, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(os.path.exists(os.path.join(up, "used.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(up, "unused.svg")))
+        self.assertFalse(os.path.exists(os.path.join(up, "unused.gif")))
+        self.assertTrue(os.path.exists(os.path.join(up, "photo.jpg")), "photos are the picture step's job")
+        self.assertIn("The file unused.svg was not used on any page, so it was not added.", open(notes, encoding="utf-8").read())
+
+    def test_a_missing_list_fails(self):
+        script = heredoc('if ! python3 - "$tools/downloaded.txt" "$tools/notes.md" <<\'PY\'', "PY")
+        repo = tempfile.mkdtemp()
+        done = subprocess.run(["python3", "-", os.path.join(repo, "nope.txt"), os.path.join(repo, "n.md")], input=script, text=True, cwd=repo, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
