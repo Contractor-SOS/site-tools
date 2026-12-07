@@ -1,0 +1,363 @@
+"""Tests for the Python parts of claude-edit.yml (SEED-05): the download step
+(SEED's upload host only, options, the SVG check, size limits) and the signed
+report to SEED. Each script is taken from its heredoc in the workflow, exactly
+as bash writes it.
+
+    python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+WORKFLOW = pathlib.Path(__file__).resolve().parent.parent / "workflows" / "claude-edit.yml"
+
+
+def heredoc(start_marker, end_line):
+    lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
+    start = next(i for i, l in enumerate(lines) if start_marker in l)
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == end_line)
+    indent = len(lines[end]) - len(lines[end].lstrip(" "))
+    return "\n".join(l[indent:] if l.strip() else "" for l in lines[start + 1:end]) + "\n"
+
+
+def load(name, start_marker, end_line):
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, name + ".py")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(heredoc(start_marker, end_line))
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+save = load("savepy", "<<'SAVEPY'", "SAVEPY")
+report = load("reportpy", "<<'REPORTPY'", "REPORTPY")
+
+CLEAN_SVG = b"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 40" width="100" height="40">
+  <title>TEST logo</title>
+  <defs>
+    <linearGradient id="g1"><stop offset="0" stop-color="#123"/><stop offset="1" stop-color="#456"/></linearGradient>
+    <style>.a { fill: url(#g1); stroke: #000 } /* a comment */</style>
+  </defs>
+  <g class="a" transform="translate(2 2)">
+    <rect x="0" y="0" width="96" height="36" rx="4" style="fill: url('#g1')"/>
+    <path d="M10 10 L 90 10" stroke-width="2"/>
+    <use xlink:href="#g1"/>
+    <text x="10" y="30" font-family="Arial">TEST</text>
+  </g>
+</svg>
+"""
+
+
+def svg(inner, root_attrs=""):
+    return ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"%s>%s</svg>'
+            % (root_attrs, inner)).encode()
+
+
+class UploadHost(unittest.TestCase):
+    def test_seed_upload_hosts_pass(self):
+        self.assertEqual(save.upload_url("https://uploads.zite.com/a/b/c.jpg?x=1"), "https://uploads.zite.com/a/b/c.jpg?x=1")
+        self.assertEqual(save.upload_url("https://eu-uploads.zite.com/a.png"), "https://eu-uploads.zite.com/a.png")
+        self.assertEqual(save.upload_url("HTTPS://UPLOADS.ZITE.COM/a.png"), "https://uploads.zite.com/a.png")
+        self.assertEqual(save.upload_url("https://uploads.zite.com/a.png#name=x.png"), "https://uploads.zite.com/a.png")
+
+    def test_everything_else_is_refused(self):
+        for url in [
+            "http://uploads.zite.com/a.jpg",
+            "https://example.com/a.jpg",
+            "https://uploads.zite.com.evil.example/a.jpg",
+            "https://evil-uploads.zite.com/a.jpg",
+            "https://us-uploads.zite.com/a.jpg",
+            "https://uploads.zite.com:443/a.jpg",
+            "https://uploads.zite.com:8443/a.jpg",
+            "https://user@uploads.zite.com/a.jpg",
+            "https://user:pass@uploads.zite.com/a.jpg",
+            "https://evil.example#@uploads.zite.com/",
+            "https://evil.example\\@uploads.zite.com/",
+            "https://uploads.zite.com./a.jpg",
+            "https://127.0.0.1/a.jpg",
+            "file:///etc/passwd",
+            "ftp://uploads.zite.com/a",
+            "https://uploads.zite.com/a b.jpg",
+            "https://uploads.zite.com/a\n.jpg",
+            "",
+            "https://" + "a" * 3000,
+        ]:
+            self.assertIsNone(save.upload_url(url), url)
+
+
+class Options(unittest.TestCase):
+    def test_defaults_and_values(self):
+        self.assertEqual(save.parse_options(""), ({"svg": "clean"}, []))
+        self.assertEqual(save.parse_options("{}"), ({"svg": "clean"}, []))
+        self.assertEqual(save.parse_options('{"svg": "refuse"}'), ({"svg": "refuse"}, []))
+        self.assertEqual(save.parse_options('{"svg": "clean", "later": 1}'), ({"svg": "clean"}, []))
+
+    def test_bad_values_fall_back_with_a_warning(self):
+        for text in ["{not json", "[1]", '"refuse"', '{"svg": "sometimes"}', '{"svg": null}']:
+            options, warnings = save.parse_options(text)
+            self.assertEqual(options, {"svg": "clean"}, text)
+            self.assertEqual(len(warnings), 1, text)
+
+
+class SvgCheck(unittest.TestCase):
+    def test_clean_drawing_passes(self):
+        self.assertIsNone(save.svg_problem(CLEAN_SVG))
+        self.assertIsNone(save.svg_problem(svg('<image width="1" height="1" href="data:image/png;base64,iVBORw0KGgo="/>')))
+        self.assertIsNone(save.svg_problem(svg(
+            '<metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></metadata>'
+            '<sodipodi:namedview xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" id="nv"/>')))
+
+    def test_unclean_drawings_are_refused(self):
+        cases = {
+            "script": svg('<script>alert(1)</script>'),
+            "script in CDATA": svg('<script><![CDATA[alert(1)]]></script>'),
+            "onload": svg('<rect width="1" height="1"/>', ' onload="alert(1)"'),
+            "onclick on a child": svg('<rect onclick="x()" width="1"/>'),
+            "outside link": svg('<a href="https://example.com"><rect width="1"/></a>'),
+            "xlink outside use": svg('<use xlink:href="https://example.com/x.svg#a"/>'),
+            "use of a file": svg('<use href="other.svg#a"/>'),
+            "outside image": svg('<image href="https://example.com/x.png"/>'),
+            "svg in data image": svg('<image href="data:image/svg+xml;base64,PHN2Zz4="/>'),
+            "foreignObject": svg('<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject>'),
+            "html element": svg('<html:script xmlns:html="http://www.w3.org/1999/xhtml">x</html:script>'),
+            "set animation": svg('<set attributeName="href" to="javascript:alert(1)"/>'),
+            "animate": svg('<animate attributeName="x" values="0;1"/>'),
+            "feImage": svg('<filter id="f"><feImage href="https://example.com/x.png"/></filter>'),
+            "style import": svg('<style>@import url(https://example.com/x.css);</style>'),
+            "style outside url": svg('<style>.a{background:url(https://example.com/x.png)}</style>'),
+            "style attr outside url": svg('<rect style="fill:url(https://example.com/x#a)"/>'),
+            "attr outside url": svg('<rect fill="url(//example.com/x#a)"/>'),
+            "css escape": svg('<style>.a{background:u\\72l(x)}</style>'),
+            "javascript in attr": svg('<rect class="javascript:x"/>'),
+            "unknown attribute": svg('<rect formaction="x"/>'),
+            "doctype": b'<!DOCTYPE svg [<!ENTITY a "b">]><svg xmlns="http://www.w3.org/2000/svg">&a;</svg>',
+            "entity only": b'<svg xmlns="http://www.w3.org/2000/svg"><!ENTITY a "b"></svg>',
+            "processing instruction": b'<?xml version="1.0"?><?xml-stylesheet href="https://example.com/x.css"?><svg xmlns="http://www.w3.org/2000/svg"/>',
+            "no namespace": b'<svg><rect/></svg>',
+            "not svg root": b'<html xmlns="http://www.w3.org/1999/xhtml"/>',
+            "broken": b'<svg xmlns="http://www.w3.org/2000/svg"><rect>',
+            "unbound prefix": b'<svg xmlns="http://www.w3.org/2000/svg"><x:rect/></svg>',
+            "empty": b"",
+            "not xml": b"\x89PNG\r\n\x1a\n",
+        }
+        for name, data in cases.items():
+            self.assertIsNotNone(save.svg_problem(data), name)
+
+
+class SaveStep(unittest.TestCase):
+    """main() against a fake run: off-list addresses are left out with the owner's
+    sentence and nothing is fetched; the request goes to a file, not the log."""
+
+    def run_main(self, inputs, fetch_ok=None):
+        temp = tempfile.mkdtemp()
+        repo = tempfile.mkdtemp()
+        os.makedirs(os.path.join(temp, "seed", "screenshots"))
+        os.makedirs(os.path.join(temp, "seed-images"))
+        event = os.path.join(temp, "event.json")
+        with open(event, "w", encoding="utf-8") as f:
+            json.dump({"inputs": inputs}, f)
+        calls = []
+
+        def fake_fetch(url, dest, most, seconds):
+            calls.append(url)
+            if fetch_ok is None:
+                return False, "HTTP 000, curl exit 6"
+            with open(dest, "wb") as f:
+                f.write(fetch_ok)
+            return True, "HTTP 200, curl exit 0"
+
+        out = io.StringIO()
+        cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": temp, "GITHUB_EVENT_PATH": event}), \
+                    mock.patch.object(save, "fetch", fake_fetch), \
+                    mock.patch.object(save, "mime_of", lambda p: "image/svg+xml"), \
+                    mock.patch.object(save.sys, "argv", ["x", "REQ-TEST"]), \
+                    contextlib.redirect_stdout(out):
+                try:
+                    save.main()
+                    code = 0
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            os.chdir(cwd)
+        notes = open(os.path.join(temp, "seed-images", "notes.md"), encoding="utf-8").read() if os.path.exists(os.path.join(temp, "seed-images", "notes.md")) else ""
+        return code, out.getvalue(), notes, calls, temp, repo
+
+    def test_off_list_files_are_left_out_and_never_fetched(self):
+        code, log, notes, calls, temp, repo = self.run_main({
+            "request": "TEST change zebra-4417", "history": "TEST history zebra-4417",
+            "screenshots": "https://example.com/shot.png", "attachments": "https://example.com/logo.svg#name=TEST-logo.svg",
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("Reference image 1 is not a SEED upload, so it wasn't used. Add the file in SEED.", notes)
+        self.assertIn("The file test-logo.svg is not a SEED upload, so it was left out. Add the file in SEED.", notes)
+        self.assertNotIn("zebra-4417", log)
+        self.assertNotIn("example.com", log)
+        self.assertIn("zebra-4417", open(os.path.join(temp, "seed", "request.md"), encoding="utf-8").read())
+
+    def test_svg_from_seed_is_checked_and_options_refuse_works(self):
+        bad = svg("<script>alert(1)</script>")
+        code, log, notes, calls, temp, repo = self.run_main({"request": "TEST", "attachments": "https://uploads.zite.com/x/logo.svg"}, bad)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("has parts a website file may not have", notes)
+        self.assertFalse(os.path.exists(os.path.join(repo, "site", "assets", "uploads", "REQ-TEST", "logo.svg")))
+        code, log, notes, calls, temp, repo = self.run_main({"request": "TEST", "attachments": "https://uploads.zite.com/x/logo.svg"}, CLEAN_SVG)
+        self.assertEqual(notes, "")
+        self.assertTrue(os.path.exists(os.path.join(repo, "site", "assets", "uploads", "REQ-TEST", "logo.svg")))
+        code, log, notes, calls, temp, repo = self.run_main({"request": "TEST", "attachments": "https://uploads.zite.com/x/logo.svg",
+                                                            "options": '{"svg": "refuse"}'}, CLEAN_SVG)
+        self.assertIn("takes pictures only", notes)
+        self.assertFalse(os.path.exists(os.path.join(repo, "site", "assets", "uploads", "REQ-TEST", "logo.svg")))
+
+    def test_size_limits(self):
+        big = CLEAN_SVG + b"<!--" + b"x" * 600000 + b"-->"
+        code, log, notes, calls, temp, repo = self.run_main({"request": "TEST", "attachments": "https://uploads.zite.com/x/big.svg"}, big)
+        self.assertIn("over the 500 KB an SVG drawing may be on a website", notes)
+
+    def test_bad_options_warn_and_no_request_stops(self):
+        code, log, notes, calls, temp, repo = self.run_main({"request": "TEST", "options": "{bad"})
+        self.assertIn("::warning::options isn't valid JSON", log)
+        code, log, notes, calls, temp, repo = self.run_main({"request": ""})
+        self.assertEqual(code, 1)
+
+
+@unittest.skipUnless(shutil.which("curl"), "needs curl")
+class Fetch(unittest.TestCase):
+    def test_no_plain_http_and_no_redirects(self):
+        dest = os.path.join(tempfile.mkdtemp(), "x")
+        ok, what = save.fetch("http://127.0.0.1:9/x", dest, 1000, 5)
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(dest))
+
+
+class Report(unittest.TestCase):
+    BODY = dict(request_id="REQ-TEST-1", repository="Contractor-SOS/seed-test-site", status="changed",
+                summary="TEST summary line one.\nLine two.", commit="0123456789abcdef0123456789abcdef01234567",
+                run_id="1", run_url="https://github.com/Contractor-SOS/seed-test-site/actions/runs/1", sent_at=1765000000)
+
+    def test_fixed_vector(self):
+        body = report.build_body(**self.BODY)
+        self.assertEqual(sorted(body), sorted(["request_id", "repository", "status", "summary", "commit", "run_id", "run_url", "branch", "sent_at"]))
+        self.assertEqual(body["sent_at"], "1765000000")
+        self.assertEqual(body["branch"], "preview")
+        self.assertEqual(report.signed_text(body).split("\n")[0], "seed-run-result-2")
+        # The same constant as edit-workflow.test.mjs, computed there the way SEED's receiver does
+        self.assertEqual(report.signature("test-secret-not-real", body),
+                         "sha256=90260c5aeee3e918ab5ef0528ecbc3e7d8a9abe4b665ebb2310cade12f0afde7")
+
+    def test_one_line_fields_and_summary_cap(self):
+        body = report.build_body(**dict(self.BODY, request_id="REQ\nX", summary="a" * 30000, sent_at=1765000000.9))
+        self.assertEqual(body["request_id"], "REQ X")
+        self.assertEqual(body["sent_at"], "1765000000")
+        self.assertEqual(len(body["summary"]), 20000)
+        self.assertTrue(body["summary"].endswith("…"))
+        self.assertEqual(len(report.cap_summary("😀" * 15000).encode("utf-16-le")) // 2 <= 20000, True)
+        self.assertEqual(report.cap_summary("short\r\nline"), "short\nline")
+
+    def run_report(self, env, answer=b'{"ok": true}'):
+        temp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(temp, "seed"))
+        with open(os.path.join(temp, "seed", "summary.md"), "w", encoding="utf-8") as f:
+            f.write("TEST summary")
+        event = os.path.join(temp, "event.json")
+        with open(event, "w", encoding="utf-8") as f:
+            json.dump({"inputs": {"callback_url": "https://callback.invalid/hook/abcdefgh"}}, f)
+        sent = []
+
+        class Answer(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            def open(self, request, timeout=None):
+                sent.append(request)
+                return Answer(answer)
+
+        out = io.StringIO()
+        full = {"RUNNER_TEMP": temp, "GITHUB_EVENT_PATH": event, "STATUS": "changed", "JOB_STATUS": "success",
+                "REQUEST_ID": "REQ-TEST-1", "REPOSITORY": "Contractor-SOS/seed-test-site", "COMMIT": "abc",
+                "RUN_ID": "1", "RUN_URL": "https://github.com/x/y/actions/runs/1"}
+        full.update(env)
+        with mock.patch.dict(os.environ, full, clear=False), \
+                mock.patch.object(report.urllib.request, "build_opener", lambda *a: Opener()), \
+                contextlib.redirect_stdout(out):
+            if "WEBHOOK_SECRET" not in env:
+                os.environ.pop("WEBHOOK_SECRET", None)
+            report.main()
+        return sent, out.getvalue()
+
+    def test_no_secret_means_nothing_is_posted(self):
+        sent, log = self.run_report({})
+        self.assertEqual(sent, [])
+        self.assertIn("::error::The result was not sent: this site's caller does not pass SEED_WEBHOOK_SECRET", log)
+        self.assertNotIn("callback.invalid", log)
+
+    def test_signed_post_and_refusal(self):
+        sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"})
+        self.assertEqual(len(sent), 1)
+        body = json.loads(sent[0].data)
+        headers = {k.lower(): v for k, v in sent[0].header_items()}
+        self.assertEqual(headers["x-seed-signature"], report.signature("test-secret-not-real", body))
+        self.assertRegex(body["sent_at"], r"^[0-9]{10}$")
+        self.assertIn("SEED answered 200", log)
+        sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"}, b'{"ok": false, "error": "TEST detail"}')
+        self.assertIn("SEED refused the result", log)
+        self.assertNotIn("TEST detail", log)
+
+
+
+class CleanupFallback(unittest.TestCase):
+    """checks.sh cleanup when images.js stops early: files sent as they are that
+    no page names are taken out, with the owner's sentence."""
+
+    def test_unnamed_as_sent_files_are_removed(self):
+        script = heredoc('if ! python3 - "$tools/downloaded.txt" "$tools/notes.md" <<\'PY\'', "PY")
+        repo = tempfile.mkdtemp()
+        up = os.path.join(repo, "site", "assets", "uploads", "REQ-TEST")
+        os.makedirs(up)
+        for name in ("used.pdf", "unused.svg", "unused.gif", "photo.jpg"):
+            with open(os.path.join(up, name), "wb") as f:
+                f.write(b"x")
+        with open(os.path.join(repo, "site", "index.html"), "w", encoding="utf-8") as f:
+            f.write('<a href="assets/uploads/REQ-TEST/used.pdf">TEST</a>')
+        listed = os.path.join(repo, "downloaded.txt")
+        notes = os.path.join(repo, "notes.md")
+        with open(listed, "w", encoding="utf-8") as f:
+            f.write("\n".join("site/assets/uploads/REQ-TEST/" + n for n in ("used.pdf", "unused.svg", "unused.gif", "photo.jpg")) + "\n")
+        open(notes, "w").close()
+        done = subprocess.run(["python3", "-", listed, notes], input=script, text=True, cwd=repo, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(os.path.exists(os.path.join(up, "used.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(up, "unused.svg")))
+        self.assertFalse(os.path.exists(os.path.join(up, "unused.gif")))
+        self.assertTrue(os.path.exists(os.path.join(up, "photo.jpg")), "photos are the picture step's job")
+        self.assertIn("The file unused.svg was not used on any page, so it was not added.", open(notes, encoding="utf-8").read())
+
+    def test_a_missing_list_fails(self):
+        script = heredoc('if ! python3 - "$tools/downloaded.txt" "$tools/notes.md" <<\'PY\'', "PY")
+        repo = tempfile.mkdtemp()
+        done = subprocess.run(["python3", "-", os.path.join(repo, "nope.txt"), os.path.join(repo, "n.md")], input=script, text=True, cwd=repo, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

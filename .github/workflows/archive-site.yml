@@ -2,6 +2,11 @@
 # and phone screenshots of every listed page, plus copies of listed files such
 # as logos. The private site-archive repo calls it, one folder per site, so
 # screenshots of old sites (which may show licensed stock photos) stay private.
+#
+# The browser driver is playwright-core at a fixed version and checksum (npm ci,
+# no install scripts) driving the runner's own Chrome, as the look step of
+# claude-edit.yml does. The checkout keeps no git sign-in; the job's token goes
+# to git only for the pull and the push at the end, in environment variables.
 name: Archive a site (shared)
 
 on:
@@ -14,7 +19,7 @@ on:
 
 jobs:
   archive:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -23,21 +28,30 @@ jobs:
       FILES_FILE: ${{ inputs.folder }}/archive-files.txt
       OUT_DIR: ${{ inputs.folder }}/old-site
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 (v6.1.0)
+        with:
+          persist-credentials: false
 
-      - name: Install a headless browser
+      - name: Install the pinned browser driver
         if: hashFiles(format('{0}/archive-pages.txt', inputs.folder)) != ''
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
-          npm init -y > /dev/null
-          npm install --silent playwright@1
-          npx playwright install --with-deps chromium
+          printf '%s\n' '{"name": "seed-archive", "private": true, "dependencies": {"playwright-core": "1.56.1"}}' > package.json
+          cat > package-lock.json <<'ARCHIVELOCK'
+          {"name": "seed-archive", "lockfileVersion": 3, "requires": true, "packages": {
+            "": {"name":"seed-archive","dependencies":{"playwright-core":"1.56.1"}},
+            "node_modules/playwright-core": {"version":"1.56.1","resolved":"https://registry.npmjs.org/playwright-core/-/playwright-core-1.56.1.tgz","integrity":"sha512-hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==","license":"Apache-2.0","bin":{"playwright-core":"cli.js"},"engines":{"node":">=18"}}
+          }}
+          ARCHIVELOCK
+          timeout 120 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+          google-chrome --version
 
       - name: Screenshot every page (desktop and phone)
         if: hashFiles(format('{0}/archive-pages.txt', inputs.folder)) != ''
         run: |
           cat > "$RUNNER_TEMP/pw/shoot.mjs" <<'JS'
-          import { chromium } from 'playwright';
+          import { chromium } from 'playwright-core';
           import fs from 'node:fs';
           import path from 'node:path';
 
@@ -52,7 +66,8 @@ jobs:
             { name: 'phone', options: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true } },
           ];
 
-          const browser = await chromium.launch();
+          // The runner's own Chrome: no browser download
+          const browser = await chromium.launch({ channel: 'chrome' });
           for (const view of views) {
             const context = await browser.newContext(view.options);
             const page = await context.newPage();
@@ -85,6 +100,8 @@ jobs:
           set -uo pipefail
           grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$FILES_FILE" | while read -r url dest; do
             if [ -z "${dest:-}" ]; then
+              # ASCII on purpose: anything else becomes "-" just after
+              # shellcheck disable=SC2018,SC2019
               name=$(basename "${url%%\?*}" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))' | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-' | sed 's/--*/-/g')
               dest="$OUT_DIR/files/$name"
             fi
@@ -92,7 +109,7 @@ jobs:
               /*|*..*|.github/*) echo "::warning::Skipping unsafe destination $dest"; continue ;;
             esac
             mkdir -p "$(dirname "$dest")"
-            if curl -fsSL --max-time 120 -o "$dest" "$url"; then
+            if curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$dest" "$url"; then
               echo "saved $dest"
             else
               echo "::warning::Couldn't download $url"
@@ -100,7 +117,13 @@ jobs:
           done
 
       - name: Commit the archive
+        env:
+          # Only this step gets the job's token, for the pull and the push. It goes
+          # to git in environment variables (never a file or the command line) and
+          # is masked.
+          PUSH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
@@ -109,5 +132,8 @@ jobs:
             exit 0
           fi
           git commit --quiet -m "Archive the old site for $OUT_DIR: screenshots and files"
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git pull --quiet --rebase origin "${GITHUB_REF_NAME}"
           git push --quiet origin "HEAD:${GITHUB_REF_NAME}"
