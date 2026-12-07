@@ -100,6 +100,8 @@ jobs:
           set -uo pipefail
           grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$FILES_FILE" | while read -r url dest; do
             if [ -z "${dest:-}" ]; then
+              # ASCII on purpose: anything else becomes "-" just after
+              # shellcheck disable=SC2018,SC2019
               name=$(basename "${url%%\?*}" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))' | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-' | sed 's/--*/-/g')
               dest="$OUT_DIR/files/$name"
             fi
