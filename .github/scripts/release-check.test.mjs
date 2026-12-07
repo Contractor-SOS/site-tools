@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { runCheck, sitemapPaths, extractRefs, classify, normalizePath, summaryOf, LIMITS, ownScriptError, logSafe, isFilePath } from './release-check.mjs';
+import { runCheck, sitemapPaths, extractRefs, classify, normalizePath, summaryOf, LIMITS, ownScriptError, logSafe, isFilePath, sameSiteHost } from './release-check.mjs';
 
 function serve(routes) {
   return new Promise((resolve) => {
@@ -205,4 +205,25 @@ test('re-check should-fix 1: a site whose home page goes to another address (bar
     bare.close();
     www.close();
   }
+});
+
+test('re-check should-fix: a home page that goes to an unrelated site is could_not_check; only www. differences switch', async () => {
+  const other = await serve({ '/': { body: '<p>someone else</p>' } });
+  const otherUrl = base(other).replace('127.0.0.1', 'localhost');
+  const away = http.createServer((req, res) => {
+    res.writeHead(302, { location: otherUrl + '/' });
+    res.end();
+  });
+  await new Promise((r) => away.listen(0, '127.0.0.1', r));
+  try {
+    const r = await runCheck(env(away, { PAGES: '/' }));
+    assert.equal(r.status, 'could_not_check');
+    assert.equal(r.warnings[0].kind, 'site_redirected_away');
+  } finally {
+    away.close();
+    other.close();
+  }
+  assert.equal(sameSiteHost('https://www.cce.com/', 'https://cce.com'), true);
+  assert.equal(sameSiteHost('https://cce.com/', 'https://www.cce.com'), true);
+  assert.equal(sameSiteHost('https://login.cloudflareaccess.com/', 'https://preview.cce.com'), false);
 });

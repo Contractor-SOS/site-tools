@@ -165,6 +165,15 @@ async function targetStatus(url) {
 }
 
 const detailOf = (r) => (r.status ? String(r.status) : r.error || 'unreachable');
+/** The same site: hosts equal once a leading www. is dropped. */
+export function sameSiteHost(a, b) {
+  try {
+    const h = (u) => new URL(u).hostname.toLowerCase().replace(/^www\./, '');
+    return h(a) === h(b);
+  } catch {
+    return false;
+  }
+}
 const originOf = (u) => {
   try {
     return new URL(u).origin;
@@ -218,7 +227,12 @@ export async function runCheck(env, deps = {}) {
   // The address the home page ends up on is the site (a bare domain that sends people to www, or the other way):
   // otherwise every same-site link would look like another site and nothing broken could count
   const landed = originOf(home.finalUrl);
-  if (landed && landed !== origin && (landed.startsWith('https://') || landed.startsWith(site.protocol))) {
+  if (landed && landed !== origin) {
+    // Only the same site with or without www. (a release that sends its home page elsewhere, or a sign-in page in
+    // front of a preview, would otherwise have the whole check run against another site)
+    if (!sameSiteHost(landed, origin) || !(landed.startsWith('https://') || landed.startsWith(site.protocol))) {
+      return cannotCheck('site_redirected_away', landed);
+    }
     warnings.push({ kind: 'site_moved', page: '/', target: landed, detail: 'checked at the address the home page goes to' });
     origin = landed;
     report.site_url = landed;
