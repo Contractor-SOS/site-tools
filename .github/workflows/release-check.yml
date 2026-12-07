@@ -1,0 +1,186 @@
+# Release check (SEED-06 part A): after a website release, SEED starts this
+# workflow to read the live site and report what is broken (pages down, script
+# errors, broken links and images, embeds down, legal pages gone). SEED decides
+# what to do with the report (roll back by itself, or tell only).
+#
+# Read only: it fetches pages and never pushes, runs no Claude and touches no
+# site repository. Its only secret is SEED_WEBHOOK_SECRET, to sign the report.
+# This repository is public, so its log is public: SEED's report address is read
+# from the run's event file (never from env, which the log prints) and masked.
+name: Release check
+# SEED finds the run for a check by this name (the run's display title)
+run-name: Release check ${{ inputs.check_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      check_id:
+        description: SEED's id for this check (REL-… after a release, PRE-… for a preview)
+        required: true
+      site_url:
+        description: The https address of the site to check
+        required: true
+      pages:
+        description: Optional paths to check, separated by commas (default every page in the sitemap)
+        required: false
+        default: ''
+      required_pages:
+        description: Optional paths that must still answer (the legal pages of the release before)
+        required: false
+        default: ''
+      strict_links:
+        description: Broken same-site links and images count as problems (true or false)
+        required: false
+        default: 'true'
+      callback_url:
+        description: Where SEED wants the report (kept out of the log)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ inputs.check_id }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Keep SEED's address out of the log
+        run: |
+          python3 - <<'PY'
+          import json, os
+          try:
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  event = json.load(f)
+          except Exception:
+              event = {}
+          url = str((event.get("inputs") or {}).get("callback_url") or "").strip()
+          if url:
+              print("::add-mask::" + url)
+              token = url.rstrip("/").rsplit("/", 1)[-1]
+              if len(token) >= 8:
+                  print("::add-mask::" + token)
+          PY
+
+      - name: Check the inputs
+        env:
+          CHECK_ID: ${{ inputs.check_id }}
+          SITE_URL: ${{ inputs.site_url }}
+          STRICT: ${{ inputs.strict_links }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$CHECK_ID" | grep -Eq '^(REL|PRE)-[A-Za-z0-9_-]{1,100}$'; then
+            echo "::error::check_id must look like REL-… or PRE-… (letters, digits, - and _)"
+            exit 1
+          fi
+          if ! printf '%s' "$SITE_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$'; then
+            echo "::error::site_url must be an https address with no path"
+            exit 1
+          fi
+          case "$STRICT" in true|false) ;; *) echo "::error::strict_links must be true or false"; exit 1 ;; esac
+
+      - name: Check out site-tools at this commit
+        uses: actions/checkout@v6
+        with:
+          path: tools
+          persist-credentials: false
+
+      - name: Install the pinned browser driver
+        run: |
+          set -euo pipefail
+          look="$RUNNER_TEMP/seed-look"
+          mkdir -p "$look"
+          # The same pinned packages as the look step of claude-edit.yml: take
+          # look.js from there, at this commit, and ask it for its pins.
+          python3 - tools/.github/workflows/claude-edit.yml "$look/look.js" <<'PY'
+          import sys
+          lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+          start = next(i for i, l in enumerate(lines) if l.strip() == "cat > \"$look/look.js\" <<'LOOKJS'")
+          end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == "LOOKJS")
+          indent = len(lines[end]) - len(lines[end].lstrip(" "))
+          body = [l[indent:] if l.strip() else "" for l in lines[start + 1:end]]
+          open(sys.argv[2], "w", encoding="utf-8").write("\n".join(body) + "\n")
+          PY
+          printf '{"private": true}\n' > "$look/package.json"
+          pins=$(node "$look/look.js" pins | tr ' ' '\n' | grep '^playwright-core@')
+          (cd "$look" && timeout 90 npm install --ignore-scripts --no-audit --no-fund --no-save --loglevel=error "$pins")
+          google-chrome --version || true
+
+      - name: Check the site
+        id: check
+        timeout-minutes: 10
+        env:
+          CHECK_ID: ${{ inputs.check_id }}
+          SITE_URL: ${{ inputs.site_url }}
+          PAGES: ${{ inputs.pages }}
+          REQUIRED_PAGES: ${{ inputs.required_pages }}
+          STRICT_LINKS: ${{ inputs.strict_links }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export OUT_DIR="$RUNNER_TEMP/release-check"
+          export LOOK_DIR="$RUNNER_TEMP/seed-look"
+          node tools/.github/scripts/release-check.mjs
+          cat "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send the report to SEED
+        if: always()
+        env:
+          CHECK_ID: ${{ inputs.check_id }}
+          SITE_URL: ${{ inputs.site_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WEBHOOK_SECRET: ${{ secrets.SEED_WEBHOOK_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, urllib.request
+          from datetime import datetime, timezone
+          # Read the address from the event file, not env, so the public log never shows it
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              callback_url = str((json.load(f).get("inputs") or {}).get("callback_url") or "").strip()
+          try:
+              with open(os.path.join(os.environ["RUNNER_TEMP"], "release-check", "report.json"), encoding="utf-8") as f:
+                  report = json.load(f)
+          except Exception:
+              # The check itself failed: that never says the release is broken
+              report = {
+                  "check_id": os.environ.get("CHECK_ID", ""), "site_url": os.environ.get("SITE_URL", ""),
+                  "status": "could_not_check", "pages_checked": 0, "problems": [], "problems_total": 0,
+                  "warnings": [{"kind": "check_failed", "page": "", "target": "", "detail": "The check stopped before it finished. The run log has the details."}],
+                  "warnings_total": 1, "legal_pages_found": [],
+                  "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              }
+          report["run_id"] = os.environ.get("RUN_ID", "")
+          report["run_url"] = os.environ.get("RUN_URL", "")
+          if not callback_url:
+              print("No SEED address for this run, so nothing to send. Status:", report["status"])
+              raise SystemExit(0)
+          data = json.dumps(report).encode("utf-8")
+          headers = {"Content-Type": "application/json"}
+          secret = os.environ.get("WEBHOOK_SECRET", "")
+          if secret:
+              # Signed over these fields joined by new lines (not the raw body), so SEED
+              # can check it from the parsed JSON
+              signed = "\n".join([str(report["check_id"]), str(report["status"]), report["run_id"], report["run_url"], str(report.get("problems_total", 0))])
+              headers["X-SEED-Signature"] = "sha256=" + hmac.new(secret.encode("utf-8"), signed.encode("utf-8"), hashlib.sha256).hexdigest()
+          request = urllib.request.Request(callback_url, data=data, headers=headers, method="POST")
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  print("SEED answered", response.status, "· status", report["status"])
+          except Exception as error:
+              print("::warning::Couldn't reach SEED (it reads finished runs by itself, so the result is only late):", type(error).__name__)
+          PY
+
+      - name: Keep the report for 7 days
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-check-report
+          path: ${{ runner.temp }}/release-check/report.json
+          retention-days: 7
+          if-no-files-found: ignore
