@@ -17,7 +17,7 @@
 //                   problems; "false": they are warnings
 //   OUT_DIR         where report.json and summary.md go
 //   RETRY_WAIT_MS   wait before a finding is checked again (default 30000)
-//   TIME_LIMIT_MS   stop starting new work after this long (default 7 minutes)
+//   TIME_LIMIT_MS   stop starting new work after this long (default 6 minutes)
 //   NO_BROWSER      "1": skip Chrome (script errors are not checked); for tests
 //   LOOK_DIR        folder where playwright-core is installed
 import fs from 'node:fs';
@@ -175,12 +175,12 @@ const originOf = (u) => {
 
 export async function runCheck(env, deps = {}) {
   const started = Date.now();
-  const timeLimit = Number(env.TIME_LIMIT_MS || 7 * 60 * 1000);
+  const timeLimit = Number(env.TIME_LIMIT_MS || 6 * 60 * 1000);
   const retryWait = Number(env.RETRY_WAIT_MS ?? 30000);
   const strict = String(env.STRICT_LINKS || 'true').toLowerCase() !== 'false';
   const overTime = () => Date.now() - started > timeLimit;
   const site = new URL(String(env.SITE_URL || '').trim());
-  const origin = site.origin;
+  let origin = site.origin;
   const pageUrl = (p) => origin + (p === '/' ? '/' : p);
   const report = {
     check_id: String(env.CHECK_ID || ''),
@@ -214,6 +214,14 @@ export async function runCheck(env, deps = {}) {
     home = await fetchStatus(pageUrl('/'));
     if (home.status === 0) return cannotCheck('site_unreachable', detailOf(home));
     if (BLOCKED.has(home.status) || home.challenged) return cannotCheck('site_blocked', home.challenged ? 'challenge' : String(home.status));
+  }
+  // The address the home page ends up on is the site (a bare domain that sends people to www, or the other way):
+  // otherwise every same-site link would look like another site and nothing broken could count
+  const landed = originOf(home.finalUrl);
+  if (landed && landed !== origin && (landed.startsWith('https://') || landed.startsWith(site.protocol))) {
+    warnings.push({ kind: 'site_moved', page: '/', target: landed, detail: 'checked at the address the home page goes to' });
+    origin = landed;
+    report.site_url = landed;
   }
 
   // Which pages: the sitemap (or the sitemaps of a sitemap index), files apart

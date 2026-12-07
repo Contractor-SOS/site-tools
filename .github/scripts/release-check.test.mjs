@@ -188,3 +188,21 @@ test('review must-fix 1 and should-fix 7: only the site own script errors count;
   assert.equal(ownScriptError('boom', '', site), true);
   assert.equal(logSafe('::error::x\nnext'), ': :error: :x next');
 });
+
+test('re-check should-fix 1: a site whose home page goes to another address (bare domain to www) is checked there, so broken links still count', async () => {
+  const www = await serve({ '/': { body: '<a href="/missing">m</a>' } });
+  const bare = http.createServer((req, res) => {
+    res.writeHead(301, { location: base(www) + req.url });
+    res.end();
+  });
+  await new Promise((r) => bare.listen(0, '127.0.0.1', r));
+  try {
+    const r = await runCheck(env(bare, { PAGES: '/' }));
+    assert.equal(r.status, 'problems', JSON.stringify(r));
+    assert.equal(r.site_url, base(www));
+    assert.ok(r.warnings.find((w) => w.kind === 'site_moved'));
+  } finally {
+    bare.close();
+    www.close();
+  }
+});
