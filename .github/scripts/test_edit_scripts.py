@@ -13,6 +13,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -268,9 +269,14 @@ class Report(unittest.TestCase):
         self.assertEqual(len(report.cap_summary("😀" * 15000).encode("utf-16-le")) // 2 <= 20000, True)
         self.assertEqual(report.cap_summary("short\r\nline"), "short\nline")
 
-    def run_report(self, env, answer=b'{"ok": true}'):
+    def run_report(self, env, answer=b'{"ok": true}', usage_runs=()):
         temp = tempfile.mkdtemp()
         os.makedirs(os.path.join(temp, "seed"))
+        if usage_runs:
+            os.makedirs(os.path.join(temp, "claude-direct"))
+            for run in usage_runs:
+                with open(os.path.join(temp, "claude-direct", run["label"] + ".usage.json"), "w", encoding="utf-8") as f:
+                    json.dump(run, f)
         with open(os.path.join(temp, "seed", "summary.md"), "w", encoding="utf-8") as f:
             f.write("TEST summary")
         event = os.path.join(temp, "event.json")
@@ -304,6 +310,62 @@ class Report(unittest.TestCase):
                 os.environ.pop("WEBHOOK_SECRET", None)
             report.main()
         return sent, out.getvalue()
+
+    RUN = {"label": "main", "signin": "plan_token", "had_result": True, "model": "claude-sonnet-5-5", "cost_usd": 0.4125,
+           "duration_ms": 61000, "num_turns": 9, "input_tokens": 1200, "output_tokens": 3400,
+           "cache_creation_input_tokens": 50000, "cache_read_input_tokens": 210000, "by_model": []}
+
+    def usage_folder(self, runs):
+        folder = tempfile.mkdtemp()
+        for run in runs:
+            with open(os.path.join(folder, run["label"] + ".usage.json"), "w", encoding="utf-8") as f:
+                json.dump(run, f)
+        return folder
+
+    def test_run_usage_adds_up_every_run(self):
+        look = dict(self.RUN, label="look-1", cost_usd=0.1, input_tokens=100, output_tokens=10,
+                    cache_creation_input_tokens=0, cache_read_input_tokens=5, duration_ms=9000)
+        usage = report.run_usage(self.usage_folder([self.RUN, look]))
+        self.assertEqual(len(usage["runs"]), 2)
+        self.assertEqual(usage["signin"], "plan_token")
+        self.assertEqual(usage["total"], {"input_tokens": 1300, "output_tokens": 3410, "cache_creation_input_tokens": 50000,
+                                          "cache_read_input_tokens": 210005, "cost_usd": 0.5125, "duration_ms": 70000})
+        # A run with no figure: the total cost is unknown, never a part total
+        broken = dict(self.RUN, label="look-2", had_result=False, cost_usd=None, input_tokens=0, output_tokens=0,
+                      cache_creation_input_tokens=0, cache_read_input_tokens=0)
+        self.assertIsNone(report.run_usage(self.usage_folder([self.RUN, broken]))["total"]["cost_usd"])
+        self.assertEqual(report.run_usage(self.usage_folder([self.RUN, dict(look, signin="api_key")]))["signin"], "mixed")
+        self.assertIsNone(report.run_usage(tempfile.mkdtemp()))
+        self.assertIsNone(report.run_usage(os.path.join(tempfile.mkdtemp(), "missing")))
+
+    def test_usage_signature_fixed_vector(self):
+        body = report.build_body(**self.BODY)
+        body["usage"] = report.usage_text({"signin": "plan_token", "runs": [], "total": {"cost_usd": 0.5, "input_tokens": 1}})
+        self.assertEqual(body["usage"], '{"runs":[],"signin":"plan_token","total":{"cost_usd":0.5,"input_tokens":1}}')
+        self.assertEqual(report.usage_signed_text(body),
+                         "seed-run-usage-1\nREQ-TEST-1\n1\n1765000000\n" + body["usage"])
+        # SEED's receiver computes the same constant (SEED-25 tests)
+        self.assertEqual(report.usage_signature("test-secret-not-real", body),
+                         "sha256=" + report.hmac.new(b"test-secret-not-real", report.usage_signed_text(body).encode(), report.hashlib.sha256).hexdigest())
+        # The run result's own signature does not change when figures are added
+        plain = report.build_body(**self.BODY)
+        self.assertEqual(report.signature("test-secret-not-real", plain), report.signature("test-secret-not-real", body))
+
+    def test_post_carries_the_figures_under_their_own_signature(self):
+        sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"}, usage_runs=[self.RUN])
+        body = json.loads(sent[0].data)
+        headers = {k.lower(): v for k, v in sent[0].header_items()}
+        self.assertEqual(headers["x-seed-signature"], report.signature("test-secret-not-real", body))
+        self.assertEqual(headers["x-seed-usage-signature"], report.usage_signature("test-secret-not-real", body))
+        usage = json.loads(body["usage"])
+        self.assertEqual(usage["total"]["cost_usd"], 0.4125)
+        self.assertNotIn("\n", body["usage"])
+        self.assertNotIn("usage", log.lower().replace("seed answered", ""))
+        # No figures: no field and no second header, exactly as before
+        sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"})
+        body = json.loads(sent[0].data)
+        self.assertNotIn("usage", body)
+        self.assertNotIn("x-seed-usage-signature", {k.lower() for k, _ in sent[0].header_items()})
 
     def test_no_secret_means_nothing_is_posted(self):
         sent, log = self.run_report({})
@@ -461,6 +523,65 @@ class ReadAnswer(unittest.TestCase):
             self.assertEqual(summary["verdict"], "look")
             self.assertEqual(summary["concerns"], [])
             self.assertIn("status=failed\n", out)
+
+
+class RunReader(unittest.TestCase):
+    """SEED-25: run.sh's reader writes each run's figures (no words, no sign-in) beside its reason"""
+
+    SCRIPT = heredoc("\"$dir/$label.usage.json\" <<'PY'", "PY")
+
+    def read(self, lines, env=None):
+        temp = tempfile.mkdtemp()
+        out = os.path.join(temp, "main.jsonl")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(l) if isinstance(l, dict) else l for l in lines) + "\n")
+        seed = os.path.join(temp, "seed")
+        os.makedirs(seed)
+        script = os.path.join(temp, "reader.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(self.SCRIPT)
+        usage = os.path.join(temp, "main.usage.json")
+        full = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")}
+        full.update({"SIGNIN": "plan_token", "CLAUDE_CODE_OAUTH_TOKEN": "TEST-token-not-real-0123456789"})
+        full.update(env or {})
+        subprocess.run([sys.executable, "-I", script, out, os.path.join(temp, "main.err"), "0",
+                        os.path.join(temp, "main.reason"), seed, usage], cwd=temp, env=full, capture_output=True, check=True)
+        with open(usage, encoding="utf-8") as f:
+            return json.load(f), open(usage, encoding="utf-8").read()
+
+    def test_figures_from_the_result(self):
+        figures, text = self.read([
+            {"type": "system", "subtype": "init", "model": "claude-sonnet-5-5", "apiKeySource": "none", "tools": [], "permissionMode": "dontAsk"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "TEST secret words of the request"}]}},
+            {"type": "result", "subtype": "success", "is_error": False, "num_turns": 7, "duration_ms": 45000, "total_cost_usd": 0.31,
+             "usage": {"input_tokens": 10, "output_tokens": 2000, "cache_creation_input_tokens": 30000, "cache_read_input_tokens": 90000},
+             "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 10, "outputTokens": 2000, "cacheCreationInputTokens": 30000,
+                                                   "cacheReadInputTokens": 90000, "costUSD": 0.31}},
+             "result": "TEST secret words of the answer"},
+        ])
+        self.assertEqual(figures["label"], "main")
+        self.assertEqual(figures["signin"], "plan_token")
+        self.assertEqual(figures["model"], "claude-sonnet-5-5")
+        self.assertEqual(figures["cost_usd"], 0.31)
+        self.assertEqual((figures["input_tokens"], figures["output_tokens"], figures["cache_creation_input_tokens"], figures["cache_read_input_tokens"]),
+                         (10, 2000, 30000, 90000))
+        self.assertEqual(figures["by_model"][0]["cost_usd"], 0.31)
+        self.assertTrue(figures["had_result"])
+        self.assertNotIn("secret words", text)
+        self.assertNotIn("TEST-token-not-real", text)
+
+    def test_no_result_still_writes_figures(self):
+        figures, _ = self.read(["not json at all"])
+        self.assertFalse(figures["had_result"])
+        self.assertIsNone(figures["cost_usd"])
+        self.assertEqual(figures["output_tokens"], 0)
+
+    def test_odd_values_are_not_figures(self):
+        figures, _ = self.read([{"type": "result", "subtype": "success", "total_cost_usd": "1.5",
+                                 "usage": {"input_tokens": -4, "output_tokens": True}, "modelUsage": []}])
+        self.assertIsNone(figures["cost_usd"])
+        self.assertEqual((figures["input_tokens"], figures["output_tokens"]), (0, 0))
+        self.assertEqual(figures["by_model"], [])
 
 
 if __name__ == "__main__":

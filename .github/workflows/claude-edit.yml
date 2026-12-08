@@ -2262,9 +2262,11 @@ jobs:
           # appear. Claude's own words stay out of the log (they can repeat the
           # request); the summary is the owner's record. Then a check that the
           # sign-in is in no file Claude could write.
-          python3 - "$out" "$err" "$rc" "$dir/$label.reason" "$seed" <<'PY'
+          python3 - "$out" "$err" "$rc" "$dir/$label.reason" "$seed" "$dir/$label.usage.json" <<'PY'
           import json, os, sys
           out, err, rc, reason_file, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+          usage_file = sys.argv[6]
+          started_model = ""
           keys = [k for k in (os.environ.get("ANTHROPIC_API_KEY", ""), os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")) if k]
           def clean(text, limit=400):
               text = str(text)
@@ -2285,6 +2287,7 @@ jobs:
                   continue
               kind = m.get("type")
               if kind == "system" and m.get("subtype") == "init":
+                  started_model = clean(m.get("model"), 100)
                   print("Started: model %s, sign-in %s, tools %s, permission mode %s" % (
                       clean(m.get("model")), clean(m.get("apiKeySource")), clean(",".join(m.get("tools") or [])), clean(m.get("permissionMode"))))
               elif kind == "assistant":
@@ -2347,6 +2350,30 @@ jobs:
                   f.write("The site builder stopped this change for safety, so nothing was saved this time. Send the request again.\n")
               reason = "a secret turned up in %d file(s) Claude could write; they were removed" % len(leaked)
           open(reason_file, "w", encoding="utf-8").write(reason)
+          # SEED-25: what this run used, for SEED's usage record. Figures only: no words
+          # of the request or of Claude's, no sign-in. Written even when the run failed
+          # (a failed run that used tokens is still charged).
+          def count(value):
+              return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 0
+          def dollars(value):
+              return round(float(value), 8) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100000 else None
+          TOKENS = (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                    ("cache_creation_input_tokens", "cacheCreationInputTokens"), ("cache_read_input_tokens", "cacheReadInputTokens"))
+          got = result or {}
+          used = got.get("usage") if isinstance(got.get("usage"), dict) else {}
+          by_model = []
+          models = got.get("modelUsage") if isinstance(got.get("modelUsage"), dict) else {}
+          for name in sorted(models)[:5]:
+              each = models[name] if isinstance(models[name], dict) else {}
+              row = {"model": clean(name, 100), "cost_usd": dollars(each.get("costUSD"))}
+              row.update({k: count(each.get(camel)) for k, camel in TOKENS})
+              by_model.append(row)
+          figures = {"label": os.path.basename(usage_file).split(".")[0], "signin": os.environ.get("SIGNIN", ""),
+                     "had_result": result is not None, "model": started_model, "cost_usd": dollars(got.get("total_cost_usd")),
+                     "duration_ms": count(got.get("duration_ms")), "num_turns": count(got.get("num_turns")), "by_model": by_model}
+          figures.update({k: count(used.get(k)) for k, _ in TOKENS})
+          with open(usage_file, "w", encoding="utf-8") as f:
+              json.dump(figures, f, sort_keys=True)
           PY
           reason=$(cat "$dir/$label.reason" 2> /dev/null || echo "the run could not be read")
           [ -z "$reason" ] || fail "$reason"
@@ -2364,7 +2391,7 @@ jobs:
       - name: Fingerprint the scripts before Claude starts
         id: pin
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           echo "sum=$(scripts_sum)" >> "$GITHUB_OUTPUT"
 
       # The same fenced direct run for both sign-ins (run.sh): the API key when the
@@ -2381,7 +2408,7 @@ jobs:
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
           MODE: ${{ steps.setup.outputs.mode }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           if [ "$MODE" = read_change ]; then
             bash "$RUNNER_TEMP/claude-direct/run.sh" read "$RUNNER_TEMP/seed/read/prompt.md" 15
@@ -2394,7 +2421,7 @@ jobs:
         env:
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-images/checks.sh" keep_inside
 
@@ -2408,7 +2435,7 @@ jobs:
         env:
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-images/checks.sh" crop
 
@@ -2422,7 +2449,7 @@ jobs:
         env:
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-images/checks.sh" cleanup
 
@@ -2436,7 +2463,7 @@ jobs:
         env:
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-images/checks.sh" guard
 
@@ -2458,7 +2485,7 @@ jobs:
           LOOK_MODE: ${{ inputs.look_mode }}
           SCRIPTS_SUM: ${{ steps.pin.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           look="$RUNNER_TEMP/seed-look"
           mkdir -p "$look"
@@ -3261,7 +3288,7 @@ jobs:
           MAX_TURNS: ${{ inputs.look_max_turns }}
           SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/claude-direct/run.sh" look-1 "$RUNNER_TEMP/seed/look-1/prompt.md" "$MAX_TURNS"
 
@@ -3275,7 +3302,7 @@ jobs:
           LOOK_OUTCOME: ${{ steps.look_direct1.outcome }}
           SCRIPTS_SUM: ${{ steps.look1.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-look/look.sh" after 1
           echo "sum=$(scripts_sum)" >> "$GITHUB_OUTPUT"
@@ -3290,7 +3317,7 @@ jobs:
         env:
           SCRIPTS_SUM: ${{ steps.look_after1.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           rc=0
           bash "$RUNNER_TEMP/seed-look/look.sh" shoot 2 || rc=$?
@@ -3310,7 +3337,7 @@ jobs:
           MAX_TURNS: ${{ inputs.look_max_turns }}
           SCRIPTS_SUM: ${{ steps.look2.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/claude-direct/run.sh" look-2 "$RUNNER_TEMP/seed/look-2/prompt.md" "$MAX_TURNS"
 
@@ -3322,7 +3349,7 @@ jobs:
           LOOK_OUTCOME: ${{ steps.look_direct2.outcome }}
           SCRIPTS_SUM: ${{ steps.look2.outputs.sum }}
         run: |
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           bash "$RUNNER_TEMP/seed-look/look.sh" after 2
           echo "sum=$(scripts_sum)" >> "$GITHUB_OUTPUT"
@@ -3335,7 +3362,7 @@ jobs:
           SCRIPTS_SUM: ${{ steps.look_after2.outputs.sum || steps.look2.outputs.sum || steps.look_after1.outputs.sum || steps.look1.outputs.sum || steps.pin.outputs.sum }}
         run: |
           if [ -s "$RUNNER_TEMP/seed-look/look.sh" ]; then
-            scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+            scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
             [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
             bash "$RUNNER_TEMP/seed-look/look.sh" finish
           fi
@@ -3352,7 +3379,7 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/seed"
           # The tripwire, before anything here runs a script while holding the token
-          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
+          scripts_sum() { (cd "$RUNNER_TEMP" && find seed-images seed-look seed-lock claude-direct git-before-claude \( -path 'claude-direct/home-*' -o -path 'claude-direct/*.jsonl' -o -path 'claude-direct/*.err' -o -path 'claude-direct/*.reason' -o -path 'claude-direct/*.usage.json' -o -path seed-images/notes.md -o -path seed-images/map.json -o -path seed-images/map.json.part \) -prune -o \( -type f -o -type l \) -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum --) | sha256sum | cut -c1-64; }
           [ "$(scripts_sum)" = "${SCRIPTS_SUM:-none}" ] || { echo "Something the site builder relies on changed while it ran, so nothing was saved this time. Send the request again." >> "$RUNNER_TEMP/seed-images/notes.md"; echo "::error::A script a later step runs changed after Claude started (tripwire), so nothing is committed"; exit 1; }
           # Git's settings as they were before Claude ran, no hooks or fsmonitor,
           # and HEAD where it was then, so nothing under .git that Claude could have
@@ -3553,6 +3580,13 @@ jobs:
           # The fields SEED signs, in this order, after the version line
           SIGNED_FIELDS = ("request_id", "repository", "status", "commit", "run_url", "run_id", "branch", "sent_at", "summary")
           SIGNATURE_VERSION = "seed-run-result-2"
+          # SEED-25: the run's usage figures travel in the field "usage" (one line of
+          # JSON) under their own signature, in the header x-seed-usage-signature, over
+          # this version line, request_id, run_id, sent_at and the usage text. A SEED
+          # that does not read them yet takes the result as before.
+          USAGE_VERSION = "seed-run-usage-1"
+          USAGE_TOKENS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+          USAGE_MOST_RUNS = 6
 
 
           def one_line(value):
@@ -3593,6 +3627,46 @@ jobs:
                   "branch": "preview",
                   "sent_at": str(int(sent_at)),
               }
+
+
+          def run_usage(folder):
+              """Every Claude run of this job (main, looks, read) as written by run.sh, added up; None when there is none"""
+              runs = []
+              try:
+                  names = sorted(n for n in os.listdir(folder) if n.endswith(".usage.json"))
+              except OSError:
+                  names = []
+              for name in names[:USAGE_MOST_RUNS]:
+                  try:
+                      with open(os.path.join(folder, name), encoding="utf-8") as f:
+                          run = json.load(f)
+                  except (OSError, ValueError):
+                      continue
+                  if isinstance(run, dict):
+                      runs.append(run)
+              if not runs:
+                  return None
+              whole = lambda v: int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+              total = {k: sum(whole(r.get(k)) for r in runs) for k in USAGE_TOKENS}
+              costs = [r.get("cost_usd") for r in runs]
+              known = all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in costs)
+              total["cost_usd"] = round(sum(costs), 8) if known else None
+              total["duration_ms"] = sum(whole(r.get("duration_ms")) for r in runs)
+              signins = sorted({str(r.get("signin") or "") for r in runs})
+              return {"signin": signins[0] if len(signins) == 1 else "mixed", "runs": runs, "total": total}
+
+
+          def usage_text(usage):
+              """One line, ASCII only, keys in order: the exact text both sides sign"""
+              return json.dumps(usage, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+          def usage_signed_text(body):
+              return "\n".join([USAGE_VERSION, body["request_id"], body["run_id"], body["sent_at"], body["usage"]])
+
+
+          def usage_signature(secret, body):
+              return "sha256=" + hmac.new(secret.encode("utf-8"), usage_signed_text(body).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -3645,6 +3719,10 @@ jobs:
                                 os.environ.get("COMMIT", ""), os.environ.get("RUN_ID", ""), os.environ.get("RUN_URL", ""),
                                 time.time())
               headers = {"Content-Type": "application/json", "x-seed-signature": signature(secret, body)}
+              usage = run_usage(os.path.join(temp, "claude-direct"))
+              if usage is not None:
+                  body["usage"] = usage_text(usage)
+                  headers["x-seed-usage-signature"] = usage_signature(secret, body)
               request = urllib.request.Request(callback_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
               opener = urllib.request.build_opener(NoRedirect)
               try:
