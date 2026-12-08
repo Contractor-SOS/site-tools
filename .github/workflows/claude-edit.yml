@@ -2172,11 +2172,6 @@ jobs:
             *) fail "the sign-in must be api_key or plan_token" ;;
           esac
           [ -x "$bin" ] || fail "Claude Code is not installed"
-          # SEED-25 (PR 6 review should-fix 1): this run's figures say "no result" until
-          # the reader below writes the real ones, so a run that is killed (a step's time
-          # limit, a cancel) still counts, with its cost unknown. label and SIGNIN are
-          # checked words by now.
-          printf '{"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": null, "duration_ms": 0, "had_result": false, "input_tokens": 0, "label": "%s", "model": "", "num_turns": 0, "output_tokens": 0, "signin": "%s"}\n' "$label" "$SIGNIN" > "$dir/$label.usage.json"
           [ -s "$prompt_file" ] || fail "the instructions file is missing"
           case "$turns" in ''|*[!0-9]*) fail "the turn limit must be a whole number" ;; esac
           # The model comes from the run's inputs: only a plain model name is let
@@ -2252,6 +2247,11 @@ jobs:
           # Claude gets its one sign-in and nothing else: no GitHub token, no OIDC
           # request token, not the other sign-in, no other API address; a fresh
           # HOME; git that runs no hooks or fsmonitor program.
+          # SEED-25 (PR 6 review should-fix 1): this run's figures say "no result" until
+          # the reader below writes the real ones, so a run that is killed (a step's time
+          # limit, a cancel) still counts, with its cost unknown. label and SIGNIN are
+          # checked words by now. Written last, right before Claude starts (PR 6 re-check).
+          printf '{"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": null, "duration_ms": 0, "had_result": false, "input_tokens": 0, "label": "%s", "model": "", "num_turns": 0, "output_tokens": 0, "signin": "%s"}\n' "$label" "$SIGNIN" > "$dir/$label.usage.json"
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
             -u GITHUB_TOKEN -u GH_TOKEN "${drop[@]}" -u ANTHROPIC_AUTH_TOKEN -u SIGNIN \
