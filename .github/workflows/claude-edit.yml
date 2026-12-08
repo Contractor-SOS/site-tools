@@ -2251,7 +2251,10 @@ jobs:
           # the reader below writes the real ones, so a run that is killed (a step's time
           # limit, a cancel) still counts, with its cost unknown. label and SIGNIN are
           # checked words by now. Written last, right before Claude starts (PR 6 re-check).
-          printf '{"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": null, "duration_ms": 0, "had_result": false, "input_tokens": 0, "label": "%s", "model": "", "num_turns": 0, "output_tokens": 0, "signin": "%s"}\n' "$label" "$SIGNIN" > "$dir/$label.usage.json"
+          printf '{"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd_e8": null, "duration_ms": 0, "had_result": false, "input_tokens": 0, "label": "%s", "model": "", "num_turns": 0, "output_tokens": 0, "signin": "%s"}\n' "$label" "$SIGNIN" > "$dir/$label.usage.json"
+          # The figure file's fingerprint travels in this step's output, so the report
+          # takes only the file this trusted step wrote (PR 6 review should-fix 2)
+          echo "usage_sha=$(sha256sum "$dir/$label.usage.json" | cut -c1-64)" >> "$GITHUB_OUTPUT"
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
             -u GITHUB_TOKEN -u GH_TOKEN "${drop[@]}" -u ANTHROPIC_AUTH_TOKEN -u SIGNIN \
@@ -2357,29 +2360,44 @@ jobs:
           open(reason_file, "w", encoding="utf-8").write(reason)
           # SEED-25: what this run used, for SEED's usage record. Figures only: no words
           # of the request or of Claude's, no sign-in. Written even when the run failed
-          # (a failed run that used tokens is still charged).
-          def count(value):
-              return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 0
-          def dollars(value):
-              return round(float(value), 8) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 100000 else None
-          TOKENS = (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
-                    ("cache_creation_input_tokens", "cacheCreationInputTokens"), ("cache_read_input_tokens", "cacheReadInputTokens"))
-          got = result or {}
-          used = got.get("usage") if isinstance(got.get("usage"), dict) else {}
-          by_model = []
-          models = got.get("modelUsage") if isinstance(got.get("modelUsage"), dict) else {}
-          for name in sorted(models)[:5]:
-              each = models[name] if isinstance(models[name], dict) else {}
-              row = {"model": clean(name, 100), "cost_usd": dollars(each.get("costUSD"))}
-              row.update({k: count(each.get(camel)) for k, camel in TOKENS})
-              by_model.append(row)
-          figures = {"label": os.path.basename(usage_file).split(".")[0], "signin": os.environ.get("SIGNIN", ""),
-                     "had_result": result is not None, "model": started_model, "cost_usd": dollars(got.get("total_cost_usd")),
-                     "duration_ms": count(got.get("duration_ms")), "num_turns": count(got.get("num_turns")), "by_model": by_model}
-          figures.update({k: count(used.get(k)) for k, _ in TOKENS})
-          with open(usage_file, "w", encoding="utf-8") as f:
-              json.dump(figures, f, sort_keys=True)
+          # (a failed run that used tokens is still charged). Money is whole numbers
+          # (CLAUDE.md rule 3, PR 6 second read M1): cost_usd_e8 is the cost in whole
+          # hundred-millionths of a dollar, read as a decimal, never added as a float;
+          # null when unknown or above what one run could cost. A problem here leaves the
+          # placeholder (cost unknown) and never fails the run (PR 6 review should-fix 3).
+          try:
+              import decimal, math
+              COST_MOST_E8 = 50 * 10 ** 8  # 50 dollars a run (Claude's pick): more is not a site edit
+              def count(value):
+                  ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                  return int(value) if ok and 0 <= value < 10 ** 12 else 0
+              def cost_e8(value):
+                  if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                      return None
+                  e8 = int(decimal.Decimal(str(value)).scaleb(8).quantize(decimal.Decimal(1), rounding=decimal.ROUND_HALF_UP))
+                  return e8 if e8 <= COST_MOST_E8 else None
+              TOKENS = (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                        ("cache_creation_input_tokens", "cacheCreationInputTokens"), ("cache_read_input_tokens", "cacheReadInputTokens"))
+              got = result or {}
+              used = got.get("usage") if isinstance(got.get("usage"), dict) else {}
+              by_model = []
+              models = got.get("modelUsage") if isinstance(got.get("modelUsage"), dict) else {}
+              for name in sorted(models)[:5]:
+                  each = models[name] if isinstance(models[name], dict) else {}
+                  row = {"model": clean(name, 100), "cost_usd_e8": cost_e8(each.get("costUSD"))}
+                  row.update({k: count(each.get(camel)) for k, camel in TOKENS})
+                  by_model.append(row)
+              figures = {"label": os.path.basename(usage_file).split(".")[0], "signin": os.environ.get("SIGNIN", ""),
+                         "had_result": result is not None, "model": started_model, "cost_usd_e8": cost_e8(got.get("total_cost_usd")),
+                         "duration_ms": count(got.get("duration_ms")), "num_turns": count(got.get("num_turns")), "by_model": by_model}
+              figures.update({k: count(used.get(k)) for k, _ in TOKENS})
+              text = json.dumps(figures, sort_keys=True)
+              with open(usage_file, "w", encoding="utf-8") as f:
+                  f.write(text)
+          except Exception as error:
+              print("The usage figures of this run were not read (%s); its cost stays unknown." % type(error).__name__)
           PY
+          echo "usage_sha=$(sha256sum "$dir/$label.usage.json" | cut -c1-64)" >> "$GITHUB_OUTPUT"
           reason=$(cat "$dir/$label.reason" 2> /dev/null || echo "the run could not be read")
           [ -z "$reason" ] || fail "$reason"
           echo "The direct Claude run ($label) finished."
@@ -3568,6 +3586,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPOSITORY: ${{ github.repository }}
           WEBHOOK_SECRET: ${{ secrets.SEED_WEBHOOK_SECRET }}
+          # The figure files' fingerprints, from the steps that ran Claude (main or read, the looks)
+          USAGE_SHA_CLAUDE: ${{ steps.claude_direct.outputs.usage_sha }}
+          USAGE_SHA_LOOK1: ${{ steps.look_direct1.outputs.usage_sha }}
+          USAGE_SHA_LOOK2: ${{ steps.look_direct2.outputs.usage_sha }}
         run: |
           python3 - <<'REPORTPY'
           # Sends the result to SEED, signed. No AI runs here. Unit tests:
@@ -3594,6 +3616,8 @@ jobs:
           USAGE_MOST_RUNS = 6
           USAGE_LABELS = ("main", "look-1", "look-2", "read")
           USAGE_SIGNINS = ("api_key", "plan_token")
+          # Money as whole hundred-millionths of a dollar; 50 dollars is the most one run may cost
+          USAGE_COST_MOST_E8 = 50 * 10 ** 8
 
 
           def one_line(value):
@@ -3636,29 +3660,39 @@ jobs:
               }
 
 
-          def run_usage(folder):
+          def run_usage(folder, expected_sha=None):
               """Every Claude run of this job (main, looks, read) as written by run.sh, added up; None when there is none"""
               runs = []
               try:
                   names = sorted(n for n in os.listdir(folder) if n.endswith(".usage.json"))
               except OSError:
                   names = []
+              untied = False
               for name in names[:USAGE_MOST_RUNS]:
                   try:
-                      with open(os.path.join(folder, name), encoding="utf-8") as f:
-                          run = json.load(f, parse_constant=no_constant)
+                      with open(os.path.join(folder, name), "rb") as f:
+                          data = f.read(65536)
+                      run = json.loads(data.decode("utf-8"), parse_constant=no_constant)
                   except (OSError, ValueError):
                       continue
                   run = usage_run(run)
-                  if run is not None:
-                      runs.append(run)
+                  if run is None:
+                      continue
+                  # Only the file the step that ran Claude wrote (its fingerprint came in
+                  # that step's output); any other is left out and the total is unknown
+                  expected = (expected_sha or {}).get(run["label"], "")
+                  if expected_sha is not None and (not expected or hashlib.sha256(data).hexdigest() != expected):
+                      untied = True
+                      continue
+                  runs.append(run)
               if not runs:
                   return None
               whole = lambda v: int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
               total = {k: sum(whole(r.get(k)) for r in runs) for k in USAGE_TOKENS}
-              costs = [r.get("cost_usd") for r in runs]
-              known = all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in costs)
-              total["cost_usd"] = round(sum(costs), 8) if known else None
+              costs = [r.get("cost_usd_e8") for r in runs]
+              known = not untied and all(isinstance(c, int) and not isinstance(c, bool) for c in costs)
+              # Whole hundred-millionths of a dollar, added as integers (CLAUDE.md rule 3)
+              total["cost_usd_e8"] = sum(costs) if known else None
               total["duration_ms"] = sum(whole(r.get("duration_ms")) for r in runs)
               signins = sorted({str(r.get("signin") or "") for r in runs})
               return {"signin": signins[0] if len(signins) == 1 else "mixed", "runs": runs, "total": total}
@@ -3674,14 +3708,14 @@ jobs:
               if not isinstance(raw, dict) or raw.get("label") not in USAGE_LABELS or raw.get("signin") not in USAGE_SIGNINS:
                   return None
               whole = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 12 else 0
-              dollars = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 100000 else None
+              cost = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= USAGE_COST_MOST_E8 else None
               name = lambda v: " ".join(str(v).split())[:100] if isinstance(v, str) else ""
               counts = USAGE_TOKENS + ("duration_ms", "num_turns")
               run = {"label": raw["label"], "signin": raw["signin"], "had_result": raw.get("had_result") is True,
-                     "model": name(raw.get("model")), "cost_usd": dollars(raw.get("cost_usd"))}
+                     "model": name(raw.get("model")), "cost_usd_e8": cost(raw.get("cost_usd_e8"))}
               run.update({k: whole(raw.get(k)) for k in counts})
               rows = raw.get("by_model") if isinstance(raw.get("by_model"), list) else []
-              run["by_model"] = [dict({"model": name(r.get("model")), "cost_usd": dollars(r.get("cost_usd"))},
+              run["by_model"] = [dict({"model": name(r.get("model")), "cost_usd_e8": cost(r.get("cost_usd_e8"))},
                                       **{k: whole(r.get(k)) for k in USAGE_TOKENS}) for r in rows[:5] if isinstance(r, dict)]
               return run
 
@@ -3751,7 +3785,10 @@ jobs:
               headers = {"Content-Type": "application/json", "x-seed-signature": signature(secret, body)}
               # The figures never stop the result going out (PR 6 review should-fix 3)
               try:
-                  usage = run_usage(os.path.join(temp, "claude-direct"))
+                  shas = os.environ.get("USAGE_SHA_CLAUDE", "")
+                  expected = {"main": shas, "read": shas, "look-1": os.environ.get("USAGE_SHA_LOOK1", ""),
+                              "look-2": os.environ.get("USAGE_SHA_LOOK2", "")}
+                  usage = run_usage(os.path.join(temp, "claude-direct"), expected)
                   if usage is not None:
                       body["usage"] = usage_text(usage)
                       headers["x-seed-usage-signature"] = usage_signature(secret, body)
