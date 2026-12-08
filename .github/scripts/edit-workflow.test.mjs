@@ -125,6 +125,14 @@ test('fix 1 tripwire: a changed or added script changes the fingerprint and stop
   assert.equal(verify(before).status, 0);
   fs.appendFileSync(path.join(dir, 'seed-images', 'notes.md'), 'a note\n');
   assert.equal(verify(before).status, 0, 'data files may change');
+  // SEED-25: run.sh writes each run's usage figures beside its reason; neither is a script
+  fs.mkdirSync(path.join(dir, 'claude-direct'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'claude-direct', 'main.usage.json'), '{"label":"main"}');
+  assert.equal(verify(before).status, 0, 'a usage file may be written');
+  // ...and run.sh writes a placeholder before Claude starts, so a killed run still counts (PR 6 review should-fix 1)
+  const runSh = steps().map((s) => s.text).join('\n');
+  assert.match(runSh, /"had_result": false, .*> "\$dir\/\$label\.usage\.json"/);
+  fs.rmSync(path.join(dir, 'claude-direct'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'seed-images', 'checks.sh'), 'echo changed\n');
   const r = verify(before);
   assert.equal(r.status, 1);
