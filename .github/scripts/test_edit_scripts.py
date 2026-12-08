@@ -359,5 +359,109 @@ class CleanupFallback(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
 
 
+readcheck = load("readcheckpy", "<<'READCHECKPY'", "READCHECKPY")
+
+
+class ReadRequest(unittest.TestCase):
+    """SEED-06 part C: Prepare the read takes SEED's request from the event file."""
+
+    def run_prepare(self, request):
+        temp = tempfile.mkdtemp()
+        event = os.path.join(temp, "event.json")
+        with open(event, "w", encoding="utf-8") as f:
+            json.dump({"inputs": {"request": request}}, f)
+        out = os.path.join(temp, "read")
+        os.makedirs(out)
+        done = subprocess.run(["python3", "-c", heredoc("<<'READPY'", "READPY"), out], capture_output=True, text=True,
+                              env=dict(os.environ, GITHUB_EVENT_PATH=event))
+        return done, out
+
+    def test_a_good_request_writes_the_three_files(self):
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        done, out = self.run_prepare(json.dumps({"commit": commit.upper(), "report": {"status": "passed"},
+                                                 "controlled": {"depositPercent": 20}}))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(open(os.path.join(out, "commit")).read(), commit)
+        self.assertEqual(json.load(open(os.path.join(out, "report.json"))), {"status": "passed"})
+        self.assertEqual(json.load(open(os.path.join(out, "controlled.json"))), {"depositPercent": 20})
+        # The log shows counts only, never the values
+        self.assertNotIn("depositPercent", done.stdout)
+
+    def test_a_bad_request_stops_before_anything_is_written(self):
+        for request in ["", "not json", "[1]", json.dumps({"commit": "abc"}), json.dumps({"commit": "g" * 40})]:
+            done, out = self.run_prepare(request)
+            self.assertNotEqual(done.returncode, 0, request)
+            self.assertFalse(os.path.exists(os.path.join(out, "commit")), request)
+
+    def test_missing_report_and_controlled_values_are_plain(self):
+        done, out = self.run_prepare(json.dumps({"commit": "a" * 40, "report": "x", "controlled": [1]}))
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(json.load(open(os.path.join(out, "report.json"))), {"note": "No check report was sent."})
+        self.assertEqual(json.load(open(os.path.join(out, "controlled.json"))), {})
+
+
+class ReadAnswer(unittest.TestCase):
+    """SEED-06 part C: Claude's answer is checked before it becomes the summary SEED gets."""
+
+    def test_check_keeps_the_shape_and_caps_the_text(self):
+        good = {"verdict": "stop", "summary": "TEST  summary\nline", "concerns": [
+            {"page": "/terms", "what": "w" * 400, "why": "y", "extra": "dropped"}, "not a concern"]}
+        answer = readcheck.check(json.dumps(good))
+        self.assertEqual(answer["verdict"], "stop")
+        self.assertEqual(answer["summary"], "TEST summary line")
+        self.assertEqual(answer["concerns"], [{"page": "/terms", "what": "w" * 249 + "…", "why": "y"}])
+        many = readcheck.check(json.dumps({"verdict": "look", "concerns": [{"page": "/", "what": "a", "why": "b"}] * 25}))
+        self.assertEqual(len(many["concerns"]), 20)
+        self.assertEqual(many["more_concerns"], 5)
+        self.assertEqual(readcheck.check(json.dumps({"verdict": "ok"})), {"verdict": "ok", "summary": "", "concerns": []})
+
+    def test_check_refuses_anything_else(self):
+        for raw in ["", "not json", "[]", json.dumps({"verdict": "fine"}), json.dumps({"verdict": "ok", "concerns": "x"})]:
+            self.assertIsNone(readcheck.check(raw), raw)
+
+    def test_the_biggest_answer_fits_the_report(self):
+        big = {"verdict": "look", "summary": "s" * 5000,
+               "concerns": [{"page": "p" * 500, "what": "😀" * 500, "why": "😀" * 500}] * 30}
+        answer = readcheck.check(json.dumps(big))
+        self.assertLessEqual(readcheck.units(answer["concerns"][0]["what"]), 250)
+        text = json.dumps(answer, ensure_ascii=False)
+        self.assertLess(len(text.encode("utf-16-le")) // 2, 20000)
+
+    def run_main(self, outcome, answer=None, changed="", want="a" * 40):
+        temp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(temp, "read"))
+        if answer is not None:
+            with open(os.path.join(temp, "read", "answer.json"), "w", encoding="utf-8") as f:
+                f.write(answer)
+        output = os.path.join(temp, "out")
+        open(output, "w").close()
+        code = 0
+        with mock.patch.dict(os.environ, {"CLAUDE_OUTCOME": outcome, "GITHUB_OUTPUT": output}), \
+                mock.patch.object(readcheck.sys, "argv", ["x", temp, want, changed]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                readcheck.main()
+            except SystemExit as e:
+                code = e.code
+        summary = json.loads(open(os.path.join(temp, "summary.md"), encoding="utf-8").read())
+        return code, summary, open(output).read()
+
+    def test_a_good_answer_is_status_read(self):
+        code, summary, out = self.run_main("success", json.dumps({"verdict": "ok", "summary": "TEST", "concerns": []}))
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["verdict"], "ok")
+        self.assertIn("status=read\n", out)
+        self.assertIn("commit=" + "a" * 40 + "\n", out)
+
+    def test_a_failed_bad_or_changing_read_is_a_look_and_fails_the_step(self):
+        for outcome, answer, changed in [("failure", None, ""), ("success", "nonsense", ""), ("success", None, ""),
+                                         ("success", json.dumps({"verdict": "ok"}), "yes"), ("skipped", None, "")]:
+            code, summary, out = self.run_main(outcome, answer, changed)
+            self.assertEqual(code, 1, (outcome, answer, changed))
+            self.assertEqual(summary["verdict"], "look")
+            self.assertEqual(summary["concerns"], [])
+            self.assertIn("status=failed\n", out)
+
+
 if __name__ == "__main__":
     unittest.main()
