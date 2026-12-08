@@ -1948,7 +1948,7 @@ jobs:
             echo
             echo "Write your answer to $read_dir/answer.json, JSON only, in this shape:"
             echo '{"verdict": "ok", "summary": "Two plain sentences for CSOS staff: what the change does.", "concerns": [{"page": "/terms-and-conditions", "what": "Deposit changed from 20% to 30%", "why": "The controlled deposit is 20%"}]}'
-            echo "verdict is ok, look or stop. concerns: at most 20, each with page (a path such as /about), what and why in plain words, each under 300 characters. An ok answer may have no concerns."
+            echo "verdict is ok, look or stop. concerns: at most 20, each with page (a path such as /about), what and why in plain words, each under 250 characters. An ok answer may have no concerns."
             echo "Write no other file."
           } > "$read_dir/prompt.md"
 
@@ -3441,15 +3441,25 @@ jobs:
           import json, os, sys
 
           MOST_CONCERNS = 20
-          MOST_TEXT = 300
+          MOST_TEXT = 250
           MOST_PAGE = 120
           MOST_SUMMARY = 1000
           VERDICTS = ("ok", "look", "stop")
 
 
+          def units(value):
+              """Length as JavaScript counts it (SEED's side), like the report's cap"""
+              return len(value.encode("utf-16-le")) // 2
+
+
           def text(value, most):
               value = " ".join(str(value or "").split())
-              return value if len(value) <= most else value[:most - 1] + "…"
+              if units(value) <= most:
+                  return value
+              cut = value[:most - 1]
+              while units(cut + "…") > most:
+                  cut = cut[:-1]
+              return cut + "…"
 
 
           def check(raw):

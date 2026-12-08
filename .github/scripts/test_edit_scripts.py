@@ -409,7 +409,7 @@ class ReadAnswer(unittest.TestCase):
         answer = readcheck.check(json.dumps(good))
         self.assertEqual(answer["verdict"], "stop")
         self.assertEqual(answer["summary"], "TEST summary line")
-        self.assertEqual(answer["concerns"], [{"page": "/terms", "what": "w" * 299 + "…", "why": "y"}])
+        self.assertEqual(answer["concerns"], [{"page": "/terms", "what": "w" * 249 + "…", "why": "y"}])
         many = readcheck.check(json.dumps({"verdict": "look", "concerns": [{"page": "/", "what": "a", "why": "b"}] * 25}))
         self.assertEqual(len(many["concerns"]), 20)
         self.assertEqual(many["more_concerns"], 5)
@@ -422,7 +422,9 @@ class ReadAnswer(unittest.TestCase):
     def test_the_biggest_answer_fits_the_report(self):
         big = {"verdict": "look", "summary": "s" * 5000,
                "concerns": [{"page": "p" * 500, "what": "😀" * 500, "why": "😀" * 500}] * 30}
-        text = json.dumps(readcheck.check(json.dumps(big)), ensure_ascii=False)
+        answer = readcheck.check(json.dumps(big))
+        self.assertLessEqual(readcheck.units(answer["concerns"][0]["what"]), 250)
+        text = json.dumps(answer, ensure_ascii=False)
         self.assertLess(len(text.encode("utf-16-le")) // 2, 20000)
 
     def run_main(self, outcome, answer=None, changed="", want="a" * 40):
