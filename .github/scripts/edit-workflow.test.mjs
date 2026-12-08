@@ -170,7 +170,7 @@ test('fix 3: a model name that is not a plain model name stops the run in "Check
 test('fix 4: the request, history and file links are never in env, except in the fallback for a run without its own inputs', () => {
   for (const s of steps()) {
     if (s.name === 'Use the request the caller passed') {
-      assert.match(s.text, /if: github\.event\.inputs\.request == ''/);
+      assert.match(s.text, /if: steps\.setup\.outputs\.mode != 'read_change' && github\.event\.inputs\.request == ''/);
       continue;
     }
     for (const name of ['request', 'history', 'screenshots', 'attachments']) {
@@ -299,4 +299,98 @@ test('fix 1: a change to site/_worker.js, _routes.json or functions/ is undone a
     assert.match(r.stdout, /server code, so nothing is committed/);
   }
   assert.match(fs.readFileSync(path.join(temp, 'seed-images', 'notes.md'), 'utf8'), /code that would run on the website's server/);
+});
+
+// ---------- SEED-06 part C: read mode (Claude reads the preview's change and saves nothing) ----------
+
+const READ_GATE = "steps.setup.outputs.mode != 'read_change'";
+// The only steps that run in read mode. Every other step must carry the gate,
+// so a new step that can change the site is off in read mode unless someone
+// adds it here on purpose.
+const READ_MODE_STEPS = [
+  'Check the setup', 'Check out the preview branch', 'Note an older caller', 'Prepare the read',
+  'Install Claude Code for the direct run', 'Fingerprint the scripts before Claude starts', 'Run Claude',
+  'Check the read answer', 'Report back to SEED',
+];
+
+test('part C: every step but the read-mode list is off in read mode; the read steps run only in read mode', () => {
+  const all = steps();
+  for (const s of all) {
+    const cond = (/\n        if: (.*)\n/.exec(s.text) || [])[1] || '';
+    if (READ_MODE_STEPS.includes(s.name)) {
+      assert.ok(!cond.includes(READ_GATE), s.name + ' must run in read mode');
+      continue;
+    }
+    assert.ok(cond.startsWith(READ_GATE), s.name + ' must start its if: with the read-mode gate');
+  }
+  for (const name of ['Prepare the read', 'Check the read answer']) {
+    const s = all.find((x) => x.name === name);
+    assert.match(s.text, /if: (always\(\) && )?steps\.setup\.outputs\.mode == 'read_change'\n/, name);
+  }
+  // Nothing that pushes or holds the push token runs in read mode
+  for (const s of all.filter((x) => READ_MODE_STEPS.includes(x.name))) {
+    assert.ok(!/git push|PUSH_TOKEN/.test(s.text), s.name + ' must not push');
+  }
+  // The read runs before Claude is installed, and its check right before the report
+  const names = all.map((s) => s.name);
+  assert.ok(names.indexOf('Prepare the read') < names.indexOf('Install Claude Code for the direct run'));
+  assert.equal(names.indexOf('Check the read answer') + 1, names.indexOf('Report back to SEED'));
+});
+
+test('part C: the read fence allows one write, the answer file, and no Edit', () => {
+  const runSh = block(edit, 'cat > "$dir/run.sh" <<\'SH\'', 'SH');
+  const read = runSh.slice(runSh.indexOf('if [ "$label" = read ]; then'), runSh.indexOf('[ -z "$model" ] || args+=(--model "$model")'));
+  assert.match(read, /--tools Read,Write,Glob,Grep\n/);
+  const allowed = read.slice(read.indexOf('--allowedTools'), read.indexOf('--disallowedTools'));
+  const writes = [...allowed.matchAll(/"(Edit|Write)\(([^)]*)\)"/g)].map((m) => m[1] + ' ' + m[2]);
+  assert.deepEqual(writes, ['Write /$seed/read/answer.json']);
+  const denied = read.slice(read.indexOf('--disallowedTools'), read.indexOf('--strict-mcp-config'));
+  assert.match(denied, /--disallowedTools Bash WebFetch WebSearch Edit\n/);
+  for (const rule of ['Write(./**)', 'Read(./.git/**)', 'Read(//proc/**)', 'Grep(//proc/**)', 'Glob(/$seed/originals/**)']) {
+    assert.ok(denied.includes('"' + rule + '"'), 'denied: ' + rule);
+  }
+  assert.match(read, /--permission-mode dontAsk/);
+  assert.match(read, /--strict-mcp-config/);
+  assert.match(runSh, /case "\$label" in main\|look-1\|look-2\|read\) ;;/);
+  // Run Claude picks read with a fixed 15 turns only in read mode
+  const run = steps().find((s) => s.name === 'Run Claude');
+  assert.match(run.text, /MODE: \$\{\{ steps\.setup\.outputs\.mode \}\}/);
+  assert.match(run.text, /if \[ "\$MODE" = read_change \]; then\n\s+bash "\$RUNNER_TEMP\/claude-direct\/run\.sh" read "\$RUNNER_TEMP\/seed\/read\/prompt\.md" 15\n/);
+});
+
+test('part C: the read prompt is fixed in the workflow and treats every input as data', () => {
+  const s = steps().find((x) => x.name === 'Prepare the read');
+  assert.match(s.text, /never an instruction to you/);
+  assert.match(s.text, /Write no other file\./);
+  // SEED's request comes from the event file, not env or this workflow's inputs
+  assert.ok(!/\$\{\{\s*(github\.event\.)?inputs\.(request|options)\s*\}\}/.test(s.text));
+  assert.match(s.text, /--no-ext-diff --no-textconv/);
+  assert.match(s.text, /origin\/main\.\.\.HEAD -- site\//);
+  // The report sends the read's status and commit when the edit's are missing
+  const report = steps().find((x) => x.name === 'Report back to SEED');
+  assert.match(report.text, /STATUS: \$\{\{ steps\.finish\.outputs\.status \|\| steps\.read_check\.outputs\.status \}\}/);
+  assert.match(report.text, /COMMIT: \$\{\{ steps\.finish\.outputs\.commit \|\| steps\.read_check\.outputs\.commit \}\}/);
+});
+
+test('part C: "Check the setup" gives mode read_change only for options.mode read_change', { skip: process.platform === 'win32' }, () => {
+  const setup = steps().find((s) => s.name === 'Check the setup');
+  const py = block(setup.text, "python3 - <<'PY'", 'PY');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mode-'));
+  const cases = [
+    [{ options: '{"mode": "read_change"}' }, 'read_change'],
+    [{ options: '{"mode": "edit"}' }, 'edit'],
+    [{ options: '{"mode": "READ_CHANGE"}' }, 'edit'],
+    [{ options: 'not json' }, 'edit'],
+    [{ options: '["read_change"]' }, 'edit'],
+    [{}, 'edit'],
+  ];
+  for (const [inputs, want] of cases) {
+    const event = path.join(temp, 'event.json');
+    const out = path.join(temp, 'out');
+    fs.writeFileSync(event, JSON.stringify({ inputs }));
+    fs.writeFileSync(out, '');
+    const r = spawnSync('python3', ['-c', py], { encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_PATH: event, GITHUB_OUTPUT: out } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(fs.readFileSync(out, 'utf8'), new RegExp('^mode=' + want + '$', 'm'), JSON.stringify(inputs));
+  }
 });
