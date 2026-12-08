@@ -338,6 +338,31 @@ class Report(unittest.TestCase):
         self.assertIsNone(report.run_usage(tempfile.mkdtemp()))
         self.assertIsNone(report.run_usage(os.path.join(tempfile.mkdtemp(), "missing")))
 
+    def test_a_killed_run_and_planted_values(self):
+        # run.sh's placeholder, left as it is when a step's time limit kills the run: the total cost is unknown
+        placeholder = {"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": None,
+                       "duration_ms": 0, "had_result": False, "input_tokens": 0, "label": "look-1", "model": "",
+                       "num_turns": 0, "output_tokens": 0, "signin": "plan_token"}
+        usage = report.run_usage(self.usage_folder([self.RUN, placeholder]))
+        self.assertEqual(len(usage["runs"]), 2)
+        self.assertIsNone(usage["total"]["cost_usd"])
+        # Only the fixed fields, checked again: other keys dropped, odd labels and sign-ins refused
+        planted = dict(self.RUN, label="read", extra="TEST words", model="x" * 500, input_tokens=-5, cost_usd=10 ** 9,
+                       by_model=[{"model": "m", "cost_usd": 1, "input_tokens": 2, "note": "TEST"}] * 9)
+        run = report.run_usage(self.usage_folder([planted]))["runs"][0]
+        self.assertNotIn("extra", run)
+        self.assertEqual(len(run["model"]), 100)
+        self.assertEqual(run["input_tokens"], 0)
+        self.assertIsNone(run["cost_usd"])
+        self.assertEqual(len(run["by_model"]), 5)
+        self.assertNotIn("note", run["by_model"][0])
+        self.assertIsNone(report.run_usage(self.usage_folder([dict(self.RUN, label="other")])))
+        self.assertIsNone(report.run_usage(self.usage_folder([dict(self.RUN, signin="TEST")])))
+        folder = tempfile.mkdtemp()
+        with open(os.path.join(folder, "main.usage.json"), "w", encoding="utf-8") as f:
+            f.write('{"label": "main", "signin": "plan_token", "cost_usd": NaN}')
+        self.assertIsNone(report.run_usage(folder))
+
     def test_usage_signature_fixed_vector(self):
         body = report.build_body(**self.BODY)
         body["usage"] = report.usage_text({"signin": "plan_token", "runs": [], "total": {"cost_usd": 0.5, "input_tokens": 1}})
@@ -365,6 +390,12 @@ class Report(unittest.TestCase):
         sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"})
         body = json.loads(sent[0].data)
         self.assertNotIn("usage", body)
+        # A failure while building the figures: the result still goes, without them
+        with mock.patch.object(report, "run_usage", side_effect=RuntimeError("TEST")):
+            sent, log = self.run_report({"WEBHOOK_SECRET": "test-secret-not-real"}, usage_runs=[self.RUN])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("usage", json.loads(sent[0].data))
+        self.assertIn("usage figures were left out", log)
         self.assertNotIn("x-seed-usage-signature", {k.lower() for k, _ in sent[0].header_items()})
 
     def test_no_secret_means_nothing_is_posted(self):

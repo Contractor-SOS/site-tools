@@ -2172,6 +2172,11 @@ jobs:
             *) fail "the sign-in must be api_key or plan_token" ;;
           esac
           [ -x "$bin" ] || fail "Claude Code is not installed"
+          # SEED-25 (PR 6 review should-fix 1): this run's figures say "no result" until
+          # the reader below writes the real ones, so a run that is killed (a step's time
+          # limit, a cancel) still counts, with its cost unknown. label and SIGNIN are
+          # checked words by now.
+          printf '{"by_model": [], "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cost_usd": null, "duration_ms": 0, "had_result": false, "input_tokens": 0, "label": "%s", "model": "", "num_turns": 0, "output_tokens": 0, "signin": "%s"}\n' "$label" "$SIGNIN" > "$dir/$label.usage.json"
           [ -s "$prompt_file" ] || fail "the instructions file is missing"
           case "$turns" in ''|*[!0-9]*) fail "the turn limit must be a whole number" ;; esac
           # The model comes from the run's inputs: only a plain model name is let
@@ -3587,6 +3592,8 @@ jobs:
           USAGE_VERSION = "seed-run-usage-1"
           USAGE_TOKENS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
           USAGE_MOST_RUNS = 6
+          USAGE_LABELS = ("main", "look-1", "look-2", "read")
+          USAGE_SIGNINS = ("api_key", "plan_token")
 
 
           def one_line(value):
@@ -3639,10 +3646,11 @@ jobs:
               for name in names[:USAGE_MOST_RUNS]:
                   try:
                       with open(os.path.join(folder, name), encoding="utf-8") as f:
-                          run = json.load(f)
+                          run = json.load(f, parse_constant=no_constant)
                   except (OSError, ValueError):
                       continue
-                  if isinstance(run, dict):
+                  run = usage_run(run)
+                  if run is not None:
                       runs.append(run)
               if not runs:
                   return None
@@ -3654,6 +3662,28 @@ jobs:
               total["duration_ms"] = sum(whole(r.get("duration_ms")) for r in runs)
               signins = sorted({str(r.get("signin") or "") for r in runs})
               return {"signin": signins[0] if len(signins) == 1 else "mixed", "runs": runs, "total": total}
+
+
+          def no_constant(name):
+              """NaN and Infinity are not figures (and SEED's JSON would refuse them)"""
+              raise ValueError("not a figure: " + name)
+
+
+          def usage_run(raw):
+              """One run's figures rebuilt from a fixed list (PR 6 review should-fix 2); None when it is not a run of ours"""
+              if not isinstance(raw, dict) or raw.get("label") not in USAGE_LABELS or raw.get("signin") not in USAGE_SIGNINS:
+                  return None
+              whole = lambda v: v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 12 else 0
+              dollars = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 100000 else None
+              name = lambda v: " ".join(str(v).split())[:100] if isinstance(v, str) else ""
+              counts = USAGE_TOKENS + ("duration_ms", "num_turns")
+              run = {"label": raw["label"], "signin": raw["signin"], "had_result": raw.get("had_result") is True,
+                     "model": name(raw.get("model")), "cost_usd": dollars(raw.get("cost_usd"))}
+              run.update({k: whole(raw.get(k)) for k in counts})
+              rows = raw.get("by_model") if isinstance(raw.get("by_model"), list) else []
+              run["by_model"] = [dict({"model": name(r.get("model")), "cost_usd": dollars(r.get("cost_usd"))},
+                                      **{k: whole(r.get(k)) for k in USAGE_TOKENS}) for r in rows[:5] if isinstance(r, dict)]
+              return run
 
 
           def usage_text(usage):
@@ -3719,10 +3749,16 @@ jobs:
                                 os.environ.get("COMMIT", ""), os.environ.get("RUN_ID", ""), os.environ.get("RUN_URL", ""),
                                 time.time())
               headers = {"Content-Type": "application/json", "x-seed-signature": signature(secret, body)}
-              usage = run_usage(os.path.join(temp, "claude-direct"))
-              if usage is not None:
-                  body["usage"] = usage_text(usage)
-                  headers["x-seed-usage-signature"] = usage_signature(secret, body)
+              # The figures never stop the result going out (PR 6 review should-fix 3)
+              try:
+                  usage = run_usage(os.path.join(temp, "claude-direct"))
+                  if usage is not None:
+                      body["usage"] = usage_text(usage)
+                      headers["x-seed-usage-signature"] = usage_signature(secret, body)
+              except Exception as error:
+                  body.pop("usage", None)
+                  headers.pop("x-seed-usage-signature", None)
+                  print("::warning::The usage figures were left out of the result:", type(error).__name__)
               request = urllib.request.Request(callback_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
               opener = urllib.request.build_opener(NoRedirect)
               try:
